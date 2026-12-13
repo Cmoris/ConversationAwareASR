@@ -31,7 +31,7 @@ def str2bool(value):
 
 
 class SmoothConvDyadicDataset:
-    """Collate aligned Fbanks or waveforms in target/partner order with one supervised side."""
+    """Keep physical channels [0, 1] fixed. Each row has one annotated utterance."""
 
     def __init__(self, partners, transforms, return_cuts, use_raw_wav=False, sample_rate=16000):
         self.use_raw_wav = use_raw_wav
@@ -41,31 +41,40 @@ class SmoothConvDyadicDataset:
         self.return_cuts = return_cuts
 
     def __getitem__(self, targets):
-        partners = CutSet.from_cuts(self.partners[cut.id] for cut in targets)
+        # Sampling follows supervision IDs. Input order follows the recording.
+        targets = list(targets)
+        target_channels = torch.tensor([cut.channel for cut in targets])
+        lanes = ([], [])
+        for target in targets:
+            partner = self.partners[target.id]
+            if {target.channel, partner.channel} != {0, 1}:
+                raise ValueError(f"Expected physical channels 0 and 1 for {target.id}")
+            lanes[target.channel].append(target)
+            lanes[partner.channel].append(partner)
+
         if self.use_raw_wav:
-            # Decode each stereo segment once, then permute physical channels.
+            # Decode each stereo segment once in physical channel order.
             pairs = []
-            for target, partner in zip(targets, partners):
+            for target in targets:
                 recording = target.recording
                 if recording.sampling_rate != self.sample_rate:
                     raise ValueError(f"{target.id} requires audio at {self.sample_rate} Hz")
                 audio = recording.load_audio(offset=target.start, duration=target.duration)
-                channels = [recording.channel_ids.index(c.channel) for c in (target, partner)]
+                channels = [recording.channel_ids.index(ch) for ch in (0, 1)]
                 pairs.append(torch.from_numpy(audio[channels].T))
             lengths = torch.tensor([pair.size(0) for pair in pairs], dtype=torch.long)
-            partner_lengths = lengths
             batch = torch.nn.utils.rnn.pad_sequence(pairs, batch_first=True)
-            target_feats, partner_feats = batch.unbind(dim=2)
+            ch0, ch1 = batch.unbind(dim=2)
         else:
-            target_feats, lengths = collate_features(targets)
-            partner_feats, partner_lengths = collate_features(partners)
-            if not torch.equal(lengths, partner_lengths):
-                raise ValueError("Target and partner feature lengths differ")
+            ch0, lengths = collate_features(CutSet.from_cuts(lanes[0]))
+            ch1, lengths_ch1 = collate_features(CutSet.from_cuts(lanes[1]))
+            if not torch.equal(lengths, lengths_ch1):
+                raise ValueError("Physical channel feature lengths differ")
             # Apply time warping once to the two aligned lanes.
-            features = torch.cat((target_feats, partner_feats), dim=-1)
+            features = torch.cat((ch0, ch1), dim=-1)
             for transform in self.transforms:
                 features = transform(features)
-            target_feats, partner_feats = features.chunk(2, dim=-1)
+            ch0, ch1 = features.chunk(2, dim=-1)
         metadata = [cut.custom for cut in targets]
         supervisions = {
             "text": [cut.supervisions[0].text for cut in targets],
@@ -74,19 +83,28 @@ class SmoothConvDyadicDataset:
             ("num_samples" if self.use_raw_wav else "num_frames"): lengths,
         }
         if self.return_cuts:
-            supervisions["cut"] = list(targets)
+            supervisions["cut"] = targets
+
+        def channel_supervisions(channel):
+            # Retain original batch indices even when only a subset belongs here.
+            rows = (target_channels == channel).nonzero(as_tuple=True)[0]
+            return {
+                key: value[rows] if torch.is_tensor(value) else [value[i] for i in rows.tolist()]
+                for key, value in supervisions.items()
+            }
+
         return {
-            "inputs": torch.stack((target_feats, partner_feats), dim=1),
+            "inputs": torch.stack((ch0, ch1), dim=1),
             "input_lens": lengths,
-            "inputs_ch0": target_feats,
-            "inputs_ch1": partner_feats,
+            "inputs_ch0": ch0,
+            "inputs_ch1": ch1,
             "input_lens_ch0": lengths,
-            "input_lens_ch1": partner_lengths,
+            "input_lens_ch1": lengths,
             "supervisions": supervisions,
-            "supervisions_ch0": supervisions,
-            "supervisions_ch1": {},
-            "target_channel": torch.tensor([cut.channel for cut in targets]),
-            "partner_channel": torch.tensor([cut.channel for cut in partners]),
+            "supervisions_ch0": channel_supervisions(0),
+            "supervisions_ch1": channel_supervisions(1),
+            "target_channel": target_channels,
+            "partner_channel": 1 - target_channels,
             "speech_event_labels": torch.tensor(
                 [meta["speech_event_labels"] for meta in metadata], dtype=torch.float32
             ),
@@ -368,7 +386,7 @@ class DualAsrFbankDataModule:
         train = self._make_dataset(cuts_ch1, train=True)
 
         if self.args.bucketing_sampler:
-            logging.info("Using DynamicBucketingSampler on channel 0 cuts.")
+            logging.info("Using DynamicBucketingSampler on paired cut IDs.")
             train_sampler = DynamicBucketingSampler(
                 cuts_ch0,
                 max_duration=self.args.max_duration,
@@ -377,7 +395,7 @@ class DualAsrFbankDataModule:
                 drop_last=self.args.drop_last,
             )
         else:
-            logging.info("Using SimpleCutSampler on channel 0 cuts.")
+            logging.info("Using SimpleCutSampler on paired cut IDs.")
             train_sampler = SimpleCutSampler(
                 cuts_ch0,
                 max_duration=self.args.max_duration,

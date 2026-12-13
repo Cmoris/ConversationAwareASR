@@ -25,7 +25,10 @@ from typing import Dict, Iterable, List, Tuple
 import torch
 from lhotse import CutSet, load_manifest_lazy
 
-from dual_channel_datamodule import DualAsrFbankDataModule
+if __package__:
+    from .dual_channel_datamodule import DualAsrFbankDataModule
+else:
+    from dual_channel_datamodule import DualAsrFbankDataModule
 
 
 SPLIT_TO_FILE = {
@@ -152,6 +155,7 @@ def check_dataloader(args):
 
         print(f"\nBatch {batch_idx}")
         print(f"  batch keys: {list(batch.keys())}")
+        breakpoint()
         tensor_info("inputs", batch["inputs"])
         tensor_info("input_lens", batch["input_lens"])
         tensor_info("inputs_ch0", batch["inputs_ch0"])
@@ -223,7 +227,7 @@ def main():
 
     if args.manifest_dir_ch0 is None:
         args.manifest_dir_ch0 = args.manifest_dir
-    if args.manifest_dir_ch1 is None:
+    if args.manifest_dir_ch1 is None and args.smoothconv_fbank_dir is None:
         raise ValueError("Please set --manifest-dir-ch1")
 
     # Make test deterministic and less surprising.
@@ -233,9 +237,9 @@ def main():
     args.enable_musan = False
     args.concatenate_cuts = False
 
-    check_manifest_files(args)
-
-    if not args.skip_pair_check:
+    if args.smoothconv_fbank_dir is None:
+        check_manifest_files(args)
+    if args.smoothconv_fbank_dir is None and not args.skip_pair_check:
         filename = SPLIT_TO_FILE[args.split]
         cuts0 = load_manifest_lazy(args.manifest_dir_ch0 / filename)
         cuts1 = load_manifest_lazy(args.manifest_dir_ch1 / filename)

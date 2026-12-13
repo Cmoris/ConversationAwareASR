@@ -37,7 +37,7 @@ from .scaling import (
     SwooshROnnx,
     Whiten,
 )
-from .zipformer import CompactRelPositionalEncoding
+from .encoders.zipformer.zipformer import CompactRelPositionalEncoding
 
 
 # Copied from https://pytorch.org/docs/1.9.0/_modules/torch/nn/modules/module.html#Module.get_submodule  # noqa

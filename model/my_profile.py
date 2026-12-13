@@ -35,7 +35,7 @@ from train import (
     get_joiner_model,
     get_params,
 )
-from zipformer import BypassModule
+from .encoders.zipformer.zipformer import BypassModule
 
 from utils.profiler import get_model_profile
 from utils.utils import make_pad_mask

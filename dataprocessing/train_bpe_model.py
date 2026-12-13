@@ -54,6 +54,11 @@ def get_args():
         type=int,
         help="Vocabulary size for BPE training",
     )
+    parser.add_argument("--model-type", choices=("unigram", "bpe"), default="unigram")
+    parser.add_argument(
+        "--user-defined-symbol", action="append", default=[],
+        help="Keep this literal as one token. Repeat the option for multiple symbols.",
+    )
 
     return parser.parse_args()
 
@@ -75,15 +80,15 @@ def main():
     vocab_size = args.vocab_size
     lang_dir = Path(args.lang_dir)
 
-    model_type = "unigram"
+    model_type = args.model_type
 
     model_prefix = f"{lang_dir}/{model_type}_{vocab_size}"
     train_text = args.transcript
     character_coverage = 1.0
     input_sentence_size = 100000000
 
-    user_defined_symbols = ["<blk>", "<sos/eos>"]
-    unk_id = len(user_defined_symbols)
+    user_defined_symbols = list(dict.fromkeys(["<blk>", "<sos/eos>", *args.user_defined_symbol]))
+    unk_id = 2
     # Note: unk_id is fixed to 2.
     # If you change it, you should also change other
     # places that are using it.

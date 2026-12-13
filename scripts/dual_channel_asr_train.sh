@@ -1,30 +1,23 @@
-export CUDA_VISIBLE_DEVICES="0,1"
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-python ./train.py \
-  --world-size 1 \
-  --num-epochs 100 \
-  --base-lr 1e-4 \
-  --start-epoch 100 \
+export CUDA_VISIBLE_DEVICES="0,1,2,3"
+
+# For non-streaming model training:
+python dual_channel_asr_train.py \
+  --world-size 4 \
+  --num-epochs 30 \
+  --start-epoch 1 \
   --use-fp16 1 \
-  --lang-type bpe \
+  --exp-dir zipformer/exp \
+  --max-duration 1000 \
+  --causal false \
+  --smoothconv-fbank-dir dataprocessing/smoothconv_cuts/fbank \
   --lang dataprocessing/bpe \
-  --bpe-model dataprocessing/bpe/bpe.model \
-  --exp-dir ./exp_wav_adamw \
-  --manifest-dir dataprocessing/cuts \
-  --use-raw-wav true \
-  --use-pretrained false \
-  --causal 1 \
-  --max-duration 500 \
-  --enable-spec-aug false \
-  --encoder-embed-type linear \
-  --num-encoder-layers 2,2,3,4,3,2 \
-  --downsampling-factor 1,2,4,8,4,2 \
-  --feedforward-dim 512,768,1024,1536,1024,768 \
-  --num-heads 4,4,4,8,4,4 \
-  --encoder-dim 192,256,448,768,448,192 \
-  --query-head-dim 32 \
-  --value-head-dim 12 \
-  --pos-head-dim 4 \
-  --pos-dim 48 \
-  --encoder-unmasked-dim 192,192,256,256,256,192 \
-  --cnn-module-kernel 31,31,15,15,15,31 \
+  --lang-type bpe \
+  --encoder-type zipformer \
+  --use-raw-wav false \
+  --positional-embedding relative \
+  --base-lr 3e-4 \
+  "$@"

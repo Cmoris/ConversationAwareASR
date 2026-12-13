@@ -26,17 +26,14 @@ import argparse
 import logging
 import math
 import os
-import pdb
 import subprocess as sp
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import k2
-import numpy as np
 import torch
 from data.asr_datamodule import ReazonSpeechAsrDataModule
 from model.decode_stream import DecodeStream
-from kaldifeat import Fbank, FbankOptions
 from lhotse import CutSet
 from model.streaming_beam_search import (
     fast_beam_search_one_best,
@@ -46,7 +43,7 @@ from model.streaming_beam_search import (
 from data.tokenizer import Tokenizer
 from torch import Tensor, nn
 from torch.nn.utils.rnn import pad_sequence
-from train import add_model_arguments, get_model, get_params
+from asr_train import add_model_arguments, get_model, get_params
 
 from utils.checkpoint import (
     average_checkpoints,
@@ -438,36 +435,21 @@ def decode_one_chunk(
     Returns:
       Return a List containing which DecodeStreams are finished.
     """
-    # pdb.set_trace()
-    # print(model)
-    # print(model.device)
-    # device = model.device
     chunk_size = int(params.chunk_size)
     left_context_len = int(params.left_context_frames)
-
-    chunk_sec = float(params.chunk_sec)
-    chunk_samples = int(chunk_sec * params.sample_rate)
-
-    samples = []
-    sample_lens = []
-    states = []
-    processed_lens = []  # Used in fast-beam-search
-    
-    for stream in decode_streams:
-        samp, samp_len = stream.get_audio_samples(chunk_samples)
-        samples.append(samp)
-        sample_lens.append(samp_len)
-        states.append(stream.states)
-        processed_lens.append(stream.done_frames)
-
-    sample_lens = torch.tensor(sample_lens, device=model.device)
-    samples = pad_sequence(samples, batch_first=True, padding_value=LOG_EPS).to(model.device)
-
-    states = stack_states(states)
-
-    features, feature_lens = model.forward_features(samples, sample_lens)
-    features = features.transpose(1, 2)
-    features = model.layer_norm(features)
+    states = stack_states([stream.states for stream in decode_streams])
+    processed_lens = [stream.done_frames for stream in decode_streams]
+    if params.use_raw_wav:
+        chunk_samples = int(float(params.chunk_sec) * params.sample_rate)
+        samples, lens = zip(*(s.get_audio_samples(chunk_samples) for s in decode_streams))
+        samples = pad_sequence(samples, batch_first=True, padding_value=LOG_EPS).to(model.device)
+        features, feature_lens = model.forward_features(samples, torch.tensor(lens, device=model.device))
+        features = model.layer_norm(features.transpose(1, 2))
+    else:
+        # The frontend consumes two Fbank frames per encoder input frame.
+        chunks, lens = zip(*(s.get_feature_frames(2 * chunk_size) for s in decode_streams))
+        features = pad_sequence(chunks, batch_first=True, padding_value=LOG_EPS).to(model.device)
+        feature_lens = torch.tensor(lens, device=model.device)
     # Make sure the length after encoder_embed is at least 1.
     # The encoder_embed subsample features (T - 7) // 2
     # The ConvNeXt module needs (7 - 1) // 2 = 3 frames of right padding after subsampling
@@ -523,9 +505,8 @@ def decode_one_chunk(
     for i in range(len(decode_streams)):
         decode_streams[i].states = states[i]
         decode_streams[i].done_frames += encoder_out_lens[i]
-        # if decode_streams[i].done:
-        # finished_streams.append(i)
-        finished_streams.append(i)
+        if decode_streams[i].done:
+            finished_streams.append(i)
 
     return finished_streams
 
@@ -560,13 +541,6 @@ def decode_dataset(
     """
     device = model.device
 
-    opts = FbankOptions()
-    opts.device = device
-    opts.frame_opts.dither = 0
-    opts.frame_opts.snip_edges = False
-    opts.frame_opts.samp_freq = 16000
-    opts.mel_opts.num_bins = 80
-
     log_interval = 100
 
     decode_results = []
@@ -583,26 +557,10 @@ def decode_dataset(
             device=device,
         )
 
-        audio: np.ndarray = cut.load_audio()
-        # audio.shape: (1, num_samples)
-        assert len(audio.shape) == 2
-        assert audio.shape[0] == 1, "Should be single channel"
-        assert audio.dtype == np.float32, audio.dtype
-
-        # The trained model is using normalized samples
-        # - this is to avoid sending [-32k,+32k] signal in...
-        # - some lhotse AudioTransform classes can make the signal
-        #   be out of range [-1, 1], hence the tolerance 10
-        assert (
-            np.abs(audio).max() <= 10
-        ), "Should be normalized to [-1, 1], 10 for tolerance..."
-
-        samples = torch.from_numpy(audio).squeeze(0)
-
-        # fbank = Fbank(opts)
-        # feature = fbank(samples.to(device))
-        # decode_stream.set_features(feature, tail_pad_len=30)
-        decode_stream.set_audio(samples)
+        if params.use_raw_wav:
+            decode_stream.set_audio(torch.from_numpy(cut.load_audio()).squeeze(0))
+        else:
+            decode_stream.set_features(torch.from_numpy(cut.load_features()))
         decode_stream.ground_truth = cut.supervisions[0].text
         decode_streams.append(decode_stream)
 
@@ -623,39 +581,18 @@ def decode_dataset(
         if num % log_interval == 0:
             logging.info(f"Cuts processed until now is {num}.")
 
-    # decode final chunks of last sequences
-    while len(decode_streams):
-        # print("INSIDE LEN DECODE STREAMS")
-        # pdb.set_trace()
-        # print(model.device)
-        # test_device = model.device
-        # print("done")
+    # A chunk may finish no streams. Keep consuming frames until all are done.
+    while decode_streams:
         finished_streams = decode_one_chunk(
             params=params, model=model, decode_streams=decode_streams
         )
-        # print('INSIDE FOR LOOP ')
-        # print(finished_streams)
-
-        if not finished_streams:
-            print("No finished streams, breaking the loop")
-            break
-
         for i in sorted(finished_streams, reverse=True):
-            try:
-                decode_results.append(
-                    (
-                        decode_streams[i].id,
-                        decode_streams[i].ground_truth.split(),
-                        tokenizer.decode(decode_streams[i].decoding_result()).split(),
-                    )
-                )
-                del decode_streams[i]
-            except IndexError as e:
-                print(f"IndexError: {e}")
-                print(f"decode_streams length: {len(decode_streams)}")
-                print(f"finished_streams: {finished_streams}")
-                print(f"i: {i}")
-                continue
+            stream = decode_streams.pop(i)
+            decode_results.append((
+                stream.id,
+                stream.ground_truth.split(),
+                tokenizer.decode(stream.decoding_result()).split(),
+            ))
 
     if params.decoding_method == "greedy_search":
         key = "greedy_search"
@@ -669,7 +606,8 @@ def decode_dataset(
         key = f"num_active_paths_{params.num_active_paths}"
     else:
         raise ValueError(f"Unsupported decoding method: {params.decoding_method}")
-    torch.cuda.synchronize()
+    if device.type == 'cuda':
+        torch.cuda.synchronize(device)
     return {key: decode_results}
 
 
@@ -771,8 +709,9 @@ def main():
     logging.info(params)
 
     logging.info("About to create model")
+    if not params.use_raw_wav:
+        params.feature_dim = 80
     model = get_model(params)
-    breakpoint()
     if not params.use_averaged_model:
         if params.iter > 0:
             filenames = find_checkpoints(params.exp_dir, iteration=-params.iter)[

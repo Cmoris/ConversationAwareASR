@@ -38,16 +38,12 @@ from typing import Dict, Iterable, List, Optional, TextIO, Tuple, Union
 
 import k2
 import k2.version
-import kaldialign
 import sentencepiece as spm
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 from lhotse.dataset.signal_transforms import time_warp as time_warp_impl
 from packaging import version
-from pypinyin import lazy_pinyin, pinyin
-from pypinyin.contrib.tone_convert import to_finals, to_finals_tone, to_initials
-from torch.utils.tensorboard import SummaryWriter
 
 from .checkpoint import average_checkpoints
 
@@ -722,6 +718,8 @@ def write_error_stats(
     Returns:
       Return None.
     """
+    import kaldialign
+
     subs: Dict[Tuple[str, str], int] = defaultdict(int)
     ins: Dict[str, int] = defaultdict(int)
     dels: Dict[str, int] = defaultdict(int)
@@ -904,6 +902,8 @@ def write_error_stats_with_timestamps(
     Returns:
       Return total word error rate and mean delay.
     """
+    import kaldialign
+
     subs: Dict[Tuple[str, str], int] = defaultdict(int)
     ins: Dict[str, int] = defaultdict(int)
     dels: Dict[str, int] = defaultdict(int)
@@ -1115,6 +1115,8 @@ def write_surt_error_stats(
     Returns:
       Return None.
     """
+    import kaldialign
+
     from meeteval.wer import wer
 
     subs: Dict[Tuple[str, str], int] = defaultdict(int)
@@ -1331,7 +1333,7 @@ class MetricsTracker(collections.defaultdict):
 
     def write_summary(
         self,
-        tb_writer: SummaryWriter,
+        tb_writer: "SummaryWriter",
         prefix: str,
         batch_idx: int,
     ) -> None:
@@ -1756,6 +1758,9 @@ def text_to_pinyin(
       output: ['x', 'iǎng', 'ch', 'ī', 'KFC']  # mode=partial_with_tone; errors=default
       output: ['x', 'iang', 'ch', 'i', 'KFC']  # mode=partial_no_tone; errors=default
     """
+
+    from pypinyin import lazy_pinyin, pinyin
+    from pypinyin.contrib.tone_convert import to_finals, to_finals_tone, to_initials
 
     assert mode in (
         "full_with_tone",

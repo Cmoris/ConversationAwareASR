@@ -273,7 +273,7 @@ class DualAsrModelFbank(nn.Module):
                 dropout=selector_dropout,
             )
             self.dialogue_fusion = nn.Sequential(
-                nn.LayerNorm(encoder_dim),
+                nn.LayerNorm(encoder_dim * 3),
                 nn.Linear(encoder_dim * 3, encoder_dim),
                 nn.SiLU(),
                 nn.Dropout(selector_dropout),
@@ -286,8 +286,20 @@ class DualAsrModelFbank(nn.Module):
                 dropout=selector_dropout,
             )
 
+    def _prepare_encoder_input(self, x, x_lens):
+        if x.ndim == 4:
+            if x.size(1) != 2:
+                raise ValueError(f"Expected target and partner Fbanks, got {x.shape}")
+            x = x.transpose(1, 2).flatten(2)
+        # Conv2dSubsampling needs nine frames to produce one encoder frame.
+        # Preserve short turn examples by extending both lanes with silence.
+        min_frames = 9
+        if x.size(1) < min_frames:
+            x = F.pad(x, (0, 0, 0, min_frames - x.size(1)), value=-23.02585)
+        return x, x_lens.clamp_min(min_frames)
+
     def forward_encoder(
-        self, x: torch.Tensor, x_lens: torch.Tensor
+        self, x: torch.Tensor, x_lens: torch.Tensor, encoder_aux_loss_scale: float = 0.0
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Compute encoder outputs.
         Args:
@@ -310,7 +322,8 @@ class DualAsrModelFbank(nn.Module):
         src_key_padding_mask = make_pad_mask(x_lens)
         x = x.permute(1, 0, 2)  # (N, T, C) -> (T, N, C)
 
-        encoder_out, encoder_out_lens = self.encoder(x, x_lens, src_key_padding_mask)
+        kwargs = {"aux_loss_scale": encoder_aux_loss_scale} if encoder_aux_loss_scale else {}
+        encoder_out, encoder_out_lens = self.encoder(x, x_lens, src_key_padding_mask, **kwargs)
 
         encoder_out = encoder_out.permute(1, 0, 2)  # (T, N, C) ->(N, T, C)
         assert torch.all(encoder_out_lens > 0), (x_lens, encoder_out_lens)
@@ -496,6 +509,47 @@ class DualAsrModelFbank(nn.Module):
 
         return simple_loss, pruned_loss
 
+    def _encode_tasks(self, x, x_lens, encoder_aux_loss_scale=0.0):
+        encoder_out, encoder_out_lens = self.forward_encoder(x, x_lens, encoder_aux_loss_scale)
+
+        return self.fuse_encoder_outputs(encoder_out, encoder_out_lens)
+
+    def fuse_encoder_outputs(self, encoder_out, encoder_out_lens):
+        """Apply the shared dialogue heads to full or accumulated encoder states."""
+        dialogue_state_logits = None
+        selector_logits = None
+        selector_weights = None
+
+        if self.use_dialogue_state_classifier:
+            padding_mask = make_pad_mask(encoder_out_lens).to(encoder_out.device)
+
+            selected_out, selector_logits, selector_weights, expert_out = (
+                self.audio_embedding_selector(encoder_out, padding_mask=padding_mask)
+            )
+            cross_out = self.language_cross_attention(
+                expert_out, padding_mask=padding_mask
+            )
+
+            fused_out = self.dialogue_fusion(
+                torch.cat([encoder_out, selected_out, cross_out], dim=-1)
+            )
+            fused_out = self.dialogue_fusion_norm(encoder_out + fused_out)
+            fused_out = fused_out.masked_fill(padding_mask.unsqueeze(-1), 0.0)
+
+            dialogue_state_logits = self.dialogue_state_classifier(
+                fused_out, encoder_out_lens
+            )
+            if self.use_selected_encoder_for_asr:
+                encoder_out = fused_out
+
+        return encoder_out, encoder_out_lens, dialogue_state_logits, selector_logits, selector_weights
+
+    def encode_for_inference(self, x, x_lens):
+        """Return ASR encoder states, their lengths and utterance turn logits."""
+        x, x_lens = self._prepare_encoder_input(x, x_lens)
+        encoder_out, lengths, turn_logits, _, _ = self._encode_tasks(x, x_lens)
+        return encoder_out, lengths, turn_logits
+
     def forward(
         self,
         x: torch.Tensor,
@@ -512,7 +566,10 @@ class DualAsrModelFbank(nn.Module):
         dialogue_state_labels: Optional[torch.Tensor] = None,
         dialogue_state_loss_scale: float = 1.0,
         return_dialogue_state_outputs: bool = False,
+        asr_valid: Optional[torch.Tensor] = None,
+        encoder_aux_loss_scale: float = 0.0,
     ):
+        x, x_lens = self._prepare_encoder_input(x, x_lens)
         assert x.ndim == 3, x.shape
         assert x_lens.ndim == 1, x_lens.shape
         assert y.num_axes == 2, y.num_axes
@@ -540,48 +597,43 @@ class DualAsrModelFbank(nn.Module):
             y = k2.ragged.cat([y, y], axis=0)
             if dialogue_state_labels is not None:
                 dialogue_state_labels = dialogue_state_labels.repeat(2)
+            if asr_valid is not None:
+                asr_valid = asr_valid.repeat(2)
 
-        # Compute encoder outputs
-        encoder_out, encoder_out_lens = self.forward_encoder(x, x_lens)
+        encoder_out, encoder_out_lens, dialogue_state_logits, selector_logits, selector_weights = (
+            self._encode_tasks(x, x_lens, encoder_aux_loss_scale)
+        )
+        encoder_frames = encoder_out_lens.sum()
+        dialogue_state_loss = encoder_out.new_zeros(())
+        if dialogue_state_logits is not None and dialogue_state_labels is not None:
+            dialogue_state_loss = F.cross_entropy(
+                dialogue_state_logits,
+                dialogue_state_labels.to(device, dtype=torch.long),
+                ignore_index=-100,
+                reduction="sum",
+            ) * dialogue_state_loss_scale
 
-        dialogue_state_loss = torch.empty(0, device=device)
-        dialogue_state_logits = None
-        selector_logits = None
-        selector_weights = None
-
-        if self.use_dialogue_state_classifier:
-            padding_mask = make_pad_mask(encoder_out_lens).to(encoder_out.device)
-
-            selected_out, selector_logits, selector_weights, expert_out = (
-                self.audio_embedding_selector(encoder_out, padding_mask=padding_mask)
-            )
-            cross_out = self.language_cross_attention(
-                expert_out, padding_mask=padding_mask
-            )
-
-            fused_out = self.dialogue_fusion(
-                torch.cat([encoder_out, selected_out, cross_out], dim=-1)
-            )
-            fused_out = self.dialogue_fusion_norm(encoder_out + fused_out)
-            fused_out = fused_out.masked_fill(padding_mask.unsqueeze(-1), 0.0)
-
-            dialogue_state_logits = self.dialogue_state_classifier(
-                fused_out, encoder_out_lens
-            )
-            if dialogue_state_labels is not None:
-                dialogue_state_loss = F.cross_entropy(
-                    dialogue_state_logits,
-                    dialogue_state_labels.to(device).long(),
-                    reduction="sum",
-                ) * dialogue_state_loss_scale
-
-            if self.use_selected_encoder_for_asr:
-                encoder_out = fused_out
-        
         row_splits = y.shape.row_splits(1)
         y_lens = row_splits[1:] - row_splits[:-1]
+        asr_count = y.dim0
+        if asr_valid is not None:
+            required_frames = y_lens.to(device)
+            if self.use_ctc:
+                padded = y.pad(mode="constant", padding_value=-1).to(device)
+                repeated = (padded[:, 1:] == padded[:, :-1]) & (padded[:, 1:] >= 0)
+                required_frames = required_frames + repeated.sum(dim=1)
+            keep = asr_valid.to(device) & (y_lens.to(device) > 0)
+            keep &= encoder_out_lens >= required_frames
+            indices = keep.nonzero(as_tuple=True)[0]
+            encoder_out = encoder_out.index_select(0, indices)
+            encoder_out_lens = encoder_out_lens.index_select(0, indices)
+            y_lens = y_lens.index_select(0, indices.to(y_lens.device))
+            y, _ = y.index(indices.to(device=y.device, dtype=torch.int32), axis=0,
+                           need_value_indexes=False)
+            asr_count = indices.numel()
+        zero_asr_loss = encoder_out.sum() * 0.0
 
-        if self.use_transducer:
+        if self.use_transducer and asr_count:
             # Compute transducer loss
             simple_loss, pruned_loss = self.forward_transducer(
                 encoder_out=encoder_out,
@@ -596,10 +648,9 @@ class DualAsrModelFbank(nn.Module):
                 simple_loss = simple_loss * 0.5
                 pruned_loss = pruned_loss * 0.5
         else:
-            simple_loss = torch.empty(0)
-            pruned_loss = torch.empty(0)
+            simple_loss = pruned_loss = zero_asr_loss
 
-        if self.use_ctc:
+        if self.use_ctc and asr_count:
             # Compute CTC loss
             targets = y.values
             if not use_cr_ctc:
@@ -620,10 +671,10 @@ class DualAsrModelFbank(nn.Module):
                 ctc_loss = ctc_loss * 0.5
                 cr_loss = cr_loss * 0.5
         else:
-            ctc_loss = torch.empty(0)
+            ctc_loss = zero_asr_loss
             cr_loss = torch.empty(0)
 
-        if self.use_attention_decoder:
+        if self.use_attention_decoder and asr_count:
             attention_decoder_loss = self.attention_decoder.calc_att_loss(
                 encoder_out=encoder_out,
                 encoder_out_lens=encoder_out_lens,
@@ -649,6 +700,8 @@ class DualAsrModelFbank(nn.Module):
         if return_dialogue_state_outputs:
             return losses + (dialogue_state_loss,), {
                 "dialogue_state_logits": dialogue_state_logits,
+                "asr_count": asr_count,
+                "encoder_frames": encoder_frames,
                 "selector_logits": selector_logits,
                 "selector_weights": selector_weights,
             }

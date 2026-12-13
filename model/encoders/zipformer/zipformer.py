@@ -24,14 +24,15 @@ import warnings
 from typing import List, Optional, Tuple, Union
 
 import torch
-from .encoder_interface import EncoderInterface
-from .scaling import (
+from ...encoder_interface import EncoderInterface
+from ...position_embedding import AbsolutePositionalEmbedding, RotaryPositionalEmbedding
+from ...scaling import (
     Identity,  # more friendly to backward hooks than nn.Identity(), for diagnostic reasons.
 )
-from .scaling import (
+from ...scaling import (
     ScaledLinear,  # not as in other dirs.. just scales down initial parameter values.
 )
-from .scaling import (
+from ...scaling import (
     ActivationDropoutAndLinear,
     Balancer,
     BiasNorm,
@@ -49,9 +50,6 @@ from torch import Tensor, nn
 
 from utils.utils import torch_autocast
 
-from .encoder_interface import EncoderInterface
-
-    
 class Zipformer2(EncoderInterface):
     """
     Args:
@@ -120,6 +118,9 @@ class Zipformer2(EncoderInterface):
         causal: bool = False,
         chunk_size: Tuple[int] = [-1],
         left_context_frames: Tuple[int] = [-1],
+        positional_embedding: str = "relative",
+        partial_rotary_factor: float = 1.0,
+        position_base: float = 10000.0,
     ) -> None:
         super(Zipformer2, self).__init__()
 
@@ -140,6 +141,16 @@ class Zipformer2(EncoderInterface):
         self.output_downsampling_factor = output_downsampling_factor  # int
         self.downsampling_factor = downsampling_factor  # tuple
         self.encoder_dim = encoder_dim = _to_tuple(encoder_dim)  # tuple
+        if positional_embedding not in ("relative", "rope", "absolute"):
+            raise ValueError(f"Unknown positional embedding: {positional_embedding}")
+        self.positional_embedding = positional_embedding
+        self.absolute_pos = (
+            AbsolutePositionalEmbedding(encoder_dim[0], base=position_base, seq_dim=0)
+            if positional_embedding == "absolute" else None
+        )
+        # Only the native relative attention branch needs position-query weights.
+        if positional_embedding != "relative":
+            pos_head_dim = 0
         self.encoder_unmasked_dim = encoder_unmasked_dim = _to_tuple(
             encoder_unmasked_dim
         )  # tuple
@@ -176,6 +187,12 @@ class Zipformer2(EncoderInterface):
                 cnn_module_kernel=cnn_module_kernel[i],
                 causal=causal,
             )
+
+            if positional_embedding == "rope":
+                encoder_layer.self_attn_weights.rope = RotaryPositionalEmbedding(
+                    query_head_dim[i] * num_heads[i], num_heads[i],
+                    partial_rotary_factor, base=position_base, seq_dim=0,
+                )
 
             # For the segment of the warmup period, we let the Conv2dSubsampling
             # layer learn something.  Then we start to warm up the other encoders.
@@ -321,6 +338,11 @@ class Zipformer2(EncoderInterface):
             - lengths, a tensor of shape (batch_size,) containing the number
               of frames in `embeddings` before padding.
         """
+        if self.absolute_pos is not None:
+            x = self.absolute_pos(x, offset=0)
+            if src_key_padding_mask is not None:
+                pad_mask_current = src_key_padding_mask[:, -x.size(0):].T
+                x = x.masked_fill(pad_mask_current.unsqueeze(-1), 0.0)
         outputs = []
         if torch.jit.is_scripting() or torch.jit.is_tracing():
             feature_masks = [1.0] * len(self.encoder_dim)
@@ -435,6 +457,7 @@ class Zipformer2(EncoderInterface):
         x_lens: Tensor,
         states: List[Tensor],
         src_key_padding_mask: Tensor,
+        position_offset: int = 0,
     ) -> Tuple[Tensor, Tensor, List[Tensor]]:
         """
         Args:
@@ -456,6 +479,11 @@ class Zipformer2(EncoderInterface):
               of frames in `embeddings` before padding.
             - updated states
         """
+        if self.absolute_pos is not None:
+            x = self.absolute_pos(x, offset=position_offset)
+            if src_key_padding_mask is not None:
+                pad_mask_current = src_key_padding_mask[:, -x.size(0):].T
+                x = x.masked_fill(pad_mask_current.unsqueeze(-1), 0.0)
         outputs = []
         new_states = []
         layer_offset = 0
@@ -1223,8 +1251,9 @@ class Zipformer2Encoder(nn.Module):
         final_layerdrop_rate: float = 0.05,
     ) -> None:
         super().__init__()
-        self.encoder_pos = CompactRelPositionalEncoding(
-            pos_dim, dropout_rate=0.15, length_factor=1.0
+        self.encoder_pos = (
+            CompactRelPositionalEncoding(pos_dim, dropout_rate=0.15, length_factor=1.0)
+            if encoder_layer.self_attn_weights.pos_head_dim else None
         )
 
         self.layers = nn.ModuleList(
@@ -1268,7 +1297,7 @@ class Zipformer2Encoder(nn.Module):
 
         Returns: a Tensor with the same shape as src.
         """
-        pos_emb = self.encoder_pos(src)
+        pos_emb = self.encoder_pos(src) if self.encoder_pos is not None else src
         output = src
 
         if not torch.jit.is_scripting() and not torch.jit.is_tracing():
@@ -1310,7 +1339,7 @@ class Zipformer2Encoder(nn.Module):
           - output, a Tensor with the same shape as src.
           - updated states
         """
-        pos_emb = self.encoder_pos(src, left_context_len)
+        pos_emb = self.encoder_pos(src, left_context_len) if self.encoder_pos is not None else src
         output = src
 
         new_states = []
@@ -1744,6 +1773,7 @@ class RelPositionMultiheadAttentionWeights(nn.Module):
         super().__init__()
         self.embed_dim = embed_dim
         self.num_heads = num_heads
+        self.rope = None
         self.query_head_dim = query_head_dim
         self.pos_head_dim = pos_head_dim
         self.dropout = dropout
@@ -1788,8 +1818,9 @@ class RelPositionMultiheadAttentionWeights(nn.Module):
         )
 
         # linear transformation for positional encoding.
-        self.linear_pos = ScaledLinear(
-            pos_dim, num_heads * pos_head_dim, bias=False, initial_scale=0.05
+        self.linear_pos = (
+            ScaledLinear(pos_dim, num_heads * pos_head_dim, bias=False, initial_scale=0.05)
+            if pos_head_dim else None
         )
 
         # the following are for diagnostics only, see --print-diagnostics option
@@ -1843,6 +1874,8 @@ class RelPositionMultiheadAttentionWeights(nn.Module):
         q = q.reshape(seq_len, batch_size, num_heads, query_head_dim)
         p = p.reshape(seq_len, batch_size, num_heads, pos_head_dim)
         k = k.reshape(seq_len, batch_size, num_heads, query_head_dim)
+        if self.rope is not None:
+            q, k = self.rope(q, k)
 
         # time1 refers to target, time2 refers to source.
         q = q.permute(2, 1, 0, 3)  # (head, batch, time1, query_head_dim)
@@ -1858,7 +1891,7 @@ class RelPositionMultiheadAttentionWeights(nn.Module):
         elif not self.training or random.random() >= float(self.pos_emb_skip_rate):
             use_pos_scores = True
 
-        if use_pos_scores:
+        if self.linear_pos is not None and use_pos_scores:
             pos_emb = self.linear_pos(pos_emb)
             seq_len2 = 2 * seq_len - 1
             pos_emb = pos_emb.reshape(-1, seq_len2, num_heads, pos_head_dim).permute(
@@ -2005,6 +2038,10 @@ class RelPositionMultiheadAttentionWeights(nn.Module):
         q = q.reshape(seq_len, batch_size, num_heads, query_head_dim)
         p = p.reshape(seq_len, batch_size, num_heads, pos_head_dim)
         k = k.reshape(k_len, batch_size, num_heads, query_head_dim)
+        if self.rope is not None:
+            # The cache stores unrotated keys. Use the same local origin
+            # for the whole window, with queries following the cached prefix.
+            q, k = self.rope(q, k, offset=left_context_len, key_offset=0)
 
         # time1 refers to target, time2 refers to source.
         q = q.permute(2, 1, 0, 3)  # (head, batch, time1, query_head_dim)
@@ -2013,42 +2050,43 @@ class RelPositionMultiheadAttentionWeights(nn.Module):
 
         attn_scores = torch.matmul(q, k)
 
-        pos_emb = self.linear_pos(pos_emb)
-        seq_len2 = 2 * seq_len - 1 + left_context_len
-        pos_emb = pos_emb.reshape(-1, seq_len2, num_heads, pos_head_dim).permute(
-            2, 0, 3, 1
-        )
-        # pos shape now: (head, {1 or batch_size}, pos_dim, seq_len2)
-
-        # (head, batch, time1, pos_dim) x (head, 1, pos_dim, seq_len2) -> (head, batch, time1, seq_len2)
-        #  [where seq_len2 represents relative position.]
-        pos_scores = torch.matmul(p, pos_emb)
-
-        if torch.jit.is_tracing():
-            (num_heads, batch_size, time1, n) = pos_scores.shape
-            rows = torch.arange(start=time1 - 1, end=-1, step=-1)
-            cols = torch.arange(k_len)
-            rows = rows.repeat(batch_size * num_heads).unsqueeze(-1)
-            indexes = rows + cols
-            pos_scores = pos_scores.reshape(-1, n)
-            pos_scores = torch.gather(pos_scores, dim=1, index=indexes)
-            pos_scores = pos_scores.reshape(num_heads, batch_size, time1, k_len)
-        # the following .as_strided() expression converts the last axis of pos_scores from relative
-        # to absolute position.  I don't know whether I might have got the time-offsets backwards or
-        # not, but let this code define which way round it is supposed to be.
-        else:
-            pos_scores = pos_scores.as_strided(
-                (num_heads, batch_size, seq_len, k_len),
-                (
-                    pos_scores.stride(0),
-                    pos_scores.stride(1),
-                    pos_scores.stride(2) - pos_scores.stride(3),
-                    pos_scores.stride(3),
-                ),
-                storage_offset=pos_scores.stride(3) * (seq_len - 1),
+        if self.linear_pos is not None:
+            pos_emb = self.linear_pos(pos_emb)
+            seq_len2 = 2 * seq_len - 1 + left_context_len
+            pos_emb = pos_emb.reshape(-1, seq_len2, num_heads, pos_head_dim).permute(
+                2, 0, 3, 1
             )
+            # pos shape now: (head, {1 or batch_size}, pos_dim, seq_len2)
 
-        attn_scores = attn_scores + pos_scores
+            # (head, batch, time1, pos_dim) x (head, 1, pos_dim, seq_len2) -> (head, batch, time1, seq_len2)
+            #  [where seq_len2 represents relative position.]
+            pos_scores = torch.matmul(p, pos_emb)
+
+            if torch.jit.is_tracing():
+                (num_heads, batch_size, time1, n) = pos_scores.shape
+                rows = torch.arange(start=time1 - 1, end=-1, step=-1)
+                cols = torch.arange(k_len)
+                rows = rows.repeat(batch_size * num_heads).unsqueeze(-1)
+                indexes = rows + cols
+                pos_scores = pos_scores.reshape(-1, n)
+                pos_scores = torch.gather(pos_scores, dim=1, index=indexes)
+                pos_scores = pos_scores.reshape(num_heads, batch_size, time1, k_len)
+            # the following .as_strided() expression converts the last axis of pos_scores from relative
+            # to absolute position.  I don't know whether I might have got the time-offsets backwards or
+            # not, but let this code define which way round it is supposed to be.
+            else:
+                pos_scores = pos_scores.as_strided(
+                    (num_heads, batch_size, seq_len, k_len),
+                    (
+                        pos_scores.stride(0),
+                        pos_scores.stride(1),
+                        pos_scores.stride(2) - pos_scores.stride(3),
+                        pos_scores.stride(3),
+                    ),
+                    storage_offset=pos_scores.stride(3) * (seq_len - 1),
+                )
+
+            attn_scores = attn_scores + pos_scores
 
         assert attn_scores.shape == (
             num_heads,

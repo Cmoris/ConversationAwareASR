@@ -2,7 +2,7 @@
 
 import torch
 from .scaling import ScheduledFloat
-from .subsampling import Conv2dSubsampling
+from .encoders.zipformer import Conv2dSubsampling
 
 
 def test_conv2d_subsampling():

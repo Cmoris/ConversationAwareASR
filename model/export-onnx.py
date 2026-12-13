@@ -73,7 +73,7 @@ from .decoder import Decoder
 from onnxruntime.quantization import QuantType, quantize_dynamic
 from .scaling_converter import convert_scaled_to_non_scaled
 from train import add_model_arguments, get_model, get_params
-from .zipformer import Zipformer2
+from .encoders.zipformer import Zipformer2
 
 from utils.checkpoint import (
     average_checkpoints,

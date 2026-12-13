@@ -1,38 +1,17 @@
-"""
-Usage:
+"""Train target-speaker ASR and turn classification from paired SmoothConv Fbanks or waveforms.
 
-export CUDA_VISIBLE_DEVICES="0,1,2,3"
-
-# For non-streaming model training:
-./zipformer/train.py \
-  --world-size 4 \
-  --num-epochs 30 \
-  --start-epoch 1 \
-  --use-fp16 1 \
-  --exp-dir zipformer/exp \
-  --max-duration 1000
-
-# For streaming model training:
-./zipformer/train.py \
-  --world-size 4 \
-  --num-epochs 30 \
-  --start-epoch 1 \
-  --use-fp16 1 \
-  --exp-dir zipformer/exp \
-  --causal 1 \
-  --max-duration 1000
-
-It supports training with:
-  - transducer loss (default), with `--use-transducer True --use-ctc False`
-  - ctc loss (not recommended), with `--use-transducer False --use-ctc True`
-  - transducer loss & ctc loss, with `--use-transducer True --use-ctc True`
+Run scripts/dual_channel_asr_train.sh or pass --smoothconv-fbank-dir and --lang
+directly. Turn predictions use the full utterance. ASR uses RNN-T by default;
+--use-ctc true enables CTC, and --use-transducer false selects CTC alone.
 """
 
+
+from __future__ import annotations
 
 import argparse
 import copy
+import json
 import logging
-import warnings
 from pathlib import Path
 from shutil import copyfile
 from typing import Any, Dict, Optional, Tuple, Union
@@ -45,24 +24,19 @@ import torch.nn as nn
 from torch.optim import AdamW
 
 
-from data.dual_channel_datamodule import DualAsrWavDataModule, DualAsrFbankDataModule
+from data.dual_channel_datamodule import DualAsrFbankDataModule
 from model.decoder import Decoder
 from model.joiner import Joiner
-from lhotse import load_manifest
-from lhotse.cut import Cut
+from model.encoders import add_encoder_arguments, build_encoder, resolve_encoder_defaults
 from lhotse.dataset.sampling.base import CutSampler
 from lhotse.utils import fix_random_seed
 from model.dual_model import DualAsrModelFbank
 from model.dual_model_wav import DualAsrModelWav
 from model.optim import Eden, ScaledAdam
-from model.scaling import ScheduledFloat
-from model.subsampling import Conv2dSubsampling, LinearSubsampling
 from data.tokenizer import Tokenizer
 from torch import Tensor
 from torch.amp import GradScaler
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.tensorboard import SummaryWriter
-from model.zipformer import Zipformer2
 
 from utils import diagnostics
 from utils.checkpoint import load_checkpoint, remove_checkpoints
@@ -107,85 +81,7 @@ def set_batch_count(model: Union[nn.Module, DDP], batch_count: float) -> None:
 
 
 def add_model_arguments(parser: argparse.ArgumentParser):
-    parser.add_argument(
-        "--num-encoder-layers",
-        type=str,
-        default="2,2,3,4,3,2",
-        help="Number of zipformer encoder layers per stack, comma separated.",
-    )
-
-    parser.add_argument(
-        "--downsampling-factor",
-        type=str,
-        default="1,2,4,8,4,2",
-        help="Downsampling factor for each stack of encoder layers.",
-    )
-
-    parser.add_argument(
-        "--feedforward-dim",
-        type=str,
-        default="512,768,1024,1536,1024,768",
-        help="Feedforward dimension of the zipformer encoder layers, per stack, comma separated.",
-    )
-
-    parser.add_argument(
-        "--num-heads",
-        type=str,
-        default="4,4,4,8,4,4",
-        help="Number of attention heads in the zipformer encoder layers: a single int or comma-separated list.",
-    )
-
-    parser.add_argument(
-        "--encoder-dim",
-        type=str,
-        default="192,256,384,512,384,256",
-        help="Embedding dimension in encoder stacks: a single int or comma-separated list.",
-    )
-
-    parser.add_argument(
-        "--query-head-dim",
-        type=str,
-        default="32",
-        help="Query/key dimension per head in encoder stacks: a single int or comma-separated list.",
-    )
-
-    parser.add_argument(
-        "--value-head-dim",
-        type=str,
-        default="12",
-        help="Value dimension per head in encoder stacks: a single int or comma-separated list.",
-    )
-
-    parser.add_argument(
-        "--pos-head-dim",
-        type=str,
-        default="4",
-        help="Positional-encoding dimension per head in encoder stacks: a single int or comma-separated list.",
-    )
-
-    parser.add_argument(
-        "--pos-dim",
-        type=int,
-        default="48",
-        help="Positional-encoding embedding dimension",
-    )
-
-    parser.add_argument(
-        "--encoder-unmasked-dim",
-        type=str,
-        default="192,192,256,256,256,192",
-        help="Unmasked dimensions in the encoders, relates to augmentation during training.  "
-        "A single int or comma-separated list.  Must be <= each corresponding encoder_dim.",
-    )
-
-    parser.add_argument(
-        "--cnn-module-kernel",
-        type=str,
-        default="31,31,15,15,15,31",
-        help="Sizes of convolutional kernels in convolution modules in each encoder stack: "
-        "a single int or comma-separated list.",
-    )
-
+    add_encoder_arguments(parser)
     parser.add_argument(
         "--decoder-dim",
         type=int,
@@ -258,22 +154,23 @@ def add_model_arguments(parser: argparse.ArgumentParser):
     parser.add_argument(
         "--use-pretrained",
         type=str2bool,
-        default=True,
-        help="If True, use Pretrained Model from huggingface.",
+        default=False,
+        help="Use a pretrained encoder.",
     )
 
     parser.add_argument(
         "--encoder-embed-type",
         type=str,
-        choices=["linear", "conv"],
-        help="Choose different subsampling type after feature extractor",
+        choices=["conv", "linear"],
+        default=None,
+        help="Automatically use conv for Fbanks and linear for waveforms.",
     )
 
     parser.add_argument(
         "--use-raw-wav",
         type=str2bool,
-        default=True,
-        help="If True, use wav samples as input.",
+        default=False,
+        help="Load target and partner waveforms from the paired SmoothConv manifests.",
     )
 
     parser.add_argument(
@@ -283,14 +180,12 @@ def add_model_arguments(parser: argparse.ArgumentParser):
         help=""
     )
 
-    parser.add_argument(
-        "--num-dialogue-states",
-        type=int,
-        default=6,
-        help=""
-    )
-    
-    
+    parser.add_argument("--turn-labels", type=Path,
+                        help="Turn mapping JSON, defaults to the parent of the Fbank directory")
+    parser.add_argument("--turn-loss-scale", type=float, default=1.0)
+    parser.add_argument("--max-cut-duration", type=float, default=30.0)
+
+
 def get_parser():
     parser = argparse.ArgumentParser(
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
@@ -313,8 +208,8 @@ def get_parser():
     parser.add_argument(
         "--tensorboard",
         type=str2bool,
-        default=True,
-        help="Should various information be logged in tensorboard.",
+        default=False,
+        help="Log training information to TensorBoard.",
     )
 
     parser.add_argument(
@@ -346,7 +241,7 @@ def get_parser():
     parser.add_argument(
         "--exp-dir",
         type=str,
-        default="zipformer/exp",
+        default=None,
         help="""The experiment dir.
         It specifies the directory where all training related
         files, e.g., checkpoints, log, etc, are saved
@@ -560,8 +455,8 @@ def get_params() -> AttributeDict:
             "log_interval": 50,
             "reset_interval": 200,
             "valid_interval": 3000,  # For the 100h subset, use 800
-            # parameters for zipformer
-            "feature_dim": 512,
+            # parameters for paired Fbanks
+            "feature_dim": 160,
             "subsampling_factor": 4,  # not passed in, this is fixed.
             "warm_step": 2000,
             "env_info": get_env_info(),
@@ -571,63 +466,6 @@ def get_params() -> AttributeDict:
     )
 
     return params
-
-
-def _to_int_tuple(s: str):
-    return tuple(map(int, s.split(",")))
-
-
-def get_encoder_embed(params: AttributeDict) -> nn.Module:
-    # encoder_embed converts the input of shape (N, T, num_features)
-    # to the shape (N, (T - 7) // 2, encoder_dims).
-    # That is, it does two things simultaneously:
-    #   (1) subsampling: T -> (T - 7) // 2
-    #   (2) embedding: num_features -> encoder_dims
-    # In the normal configuration, we will downsample once more at the end
-    # by a factor of 2, and most of the encoder stacks will run at a lower
-    # sampling rate.
-    if 'linear' in params.encoder_embed_type and params.use_raw_wav:
-        encoder_embed = LinearSubsampling(
-            in_channels=params.feature_dim,
-            out_channels=_to_int_tuple(params.encoder_dim)[0],
-            dropout=ScheduledFloat((0.0, 0.3), (20000.0, 0.1)),
-        )
-    elif 'conv' in params.encoder_embed_type:
-        encoder_embed = Conv2dSubsampling(
-            in_channels=params.feature_dim,
-            out_channels=_to_int_tuple(params.encoder_dim)[0],
-            dropout=ScheduledFloat((0.0, 0.3), (20000.0, 0.1)),
-        )
-    else:
-        raise ValueError
-
-    return encoder_embed
-
-
-def get_encoder_model(params: AttributeDict) -> nn.Module:
-    if params.use_pretrained:
-        encoder = Zipformer2.from_hf_pretrained()
-    else:
-        encoder = Zipformer2(
-            output_downsampling_factor=2,
-            downsampling_factor=_to_int_tuple(params.downsampling_factor),
-            num_encoder_layers=_to_int_tuple(params.num_encoder_layers),
-            encoder_dim=_to_int_tuple(params.encoder_dim),
-            encoder_unmasked_dim=_to_int_tuple(params.encoder_unmasked_dim),
-            query_head_dim=_to_int_tuple(params.query_head_dim),
-            pos_head_dim=_to_int_tuple(params.pos_head_dim),
-            value_head_dim=_to_int_tuple(params.value_head_dim),
-            pos_dim=params.pos_dim,
-            num_heads=_to_int_tuple(params.num_heads),
-            feedforward_dim=_to_int_tuple(params.feedforward_dim),
-            cnn_module_kernel=_to_int_tuple(params.cnn_module_kernel),
-            dropout=ScheduledFloat((0.0, 0.3), (20000.0, 0.1)),
-            warmup_batches=4000.0,
-            causal=params.causal,
-            chunk_size=_to_int_tuple(params.chunk_size),
-            left_context_frames=_to_int_tuple(params.left_context_frames),
-        )
-    return encoder
 
 
 def get_decoder_model(params: AttributeDict) -> nn.Module:
@@ -640,9 +478,9 @@ def get_decoder_model(params: AttributeDict) -> nn.Module:
     return decoder
 
 
-def get_joiner_model(params: AttributeDict) -> nn.Module:
+def get_joiner_model(params: AttributeDict, encoder_dim: int) -> nn.Module:
     joiner = Joiner(
-        encoder_dim=max(_to_int_tuple(params.encoder_dim)),
+        encoder_dim=encoder_dim,
         decoder_dim=params.decoder_dim,
         joiner_dim=params.joiner_dim,
         vocab_size=params.vocab_size,
@@ -657,44 +495,39 @@ def get_model(params: AttributeDict) -> nn.Module:
         f"params.use_ctc={params.use_ctc}"
     )
 
-    encoder_embed = get_encoder_embed(params)
-    encoder = get_encoder_model(params)
+    encoder_embed, encoder, encoder_dim = build_encoder(params)
+    if params.selector_num_heads <= 0 or encoder_dim % params.selector_num_heads:
+        raise ValueError("Encoder output dimension must be divisible by selector-num-heads")
 
     if params.use_transducer:
         decoder = get_decoder_model(params)
-        joiner = get_joiner_model(params)
+        joiner = get_joiner_model(params, encoder_dim)
     else:
         decoder = None
         joiner = None
-    if params.use_raw_wav:
-        model = DualAsrModelWav(
-            encoder_embed=encoder_embed,
-            encoder=encoder,
-            decoder=decoder,
-            joiner=joiner,
-            feature_dim=params.feature_dim,
-            encoder_dim=max(_to_int_tuple(params.encoder_dim)),
-            decoder_dim=params.decoder_dim,
-            vocab_size=params.vocab_size,
-            use_transducer=params.use_transducer,
-            use_ctc=params.use_ctc,
-            use_pretrained=params.use_pretrained,
+    model_type = DualAsrModelFbank
+    waveform_args = {}
+    if params.get("use_raw_wav"):
+        model_type = DualAsrModelWav
+        waveform_args = dict(
+            feature_dim=params.feature_enc_layers[-1][0],
+            feature_enc_layers=params.feature_enc_layers,
             feature_grad_mult=params.feature_grad_mult,
-            feature_enc_layers=params.feature_enc_layers
         )
-    else:
-        model = DualAsrModelFbank(
-            encoder_embed=encoder_embed,
-            encoder=encoder,
-            decoder=decoder,
-            joiner=joiner,
-            encoder_dim=max(_to_int_tuple(params.encoder_dim)),
-            decoder_dim=params.decoder_dim,
-            vocab_size=params.vocab_size,
-            use_transducer=params.use_transducer,
-            use_ctc=params.use_ctc,
-        )
-    return model
+    return model_type(
+        **waveform_args,
+        encoder_embed=encoder_embed,
+        encoder=encoder,
+        decoder=decoder,
+        joiner=joiner,
+        encoder_dim=encoder_dim,
+        decoder_dim=params.decoder_dim,
+        vocab_size=params.vocab_size,
+        use_transducer=params.use_transducer,
+        use_ctc=params.use_ctc,
+        num_dialogue_states=len(params.turn_label_names),
+        selector_num_heads=params.selector_num_heads,
+    )
 
 
 def load_checkpoint_if_available(
@@ -745,6 +578,19 @@ def load_checkpoint_if_available(
         optimizer=optimizer,
         scheduler=scheduler,
     )
+
+    # Absolute and rotary encoders have identical parameter shapes. A strict
+    # state dict load alone cannot detect a change in their position semantics.
+    mode = params.get("positional_embedding", "relative")
+    settings = {"positional_embedding": "relative"}
+    if mode != "relative":
+        settings["position_base"] = 10000.0
+    if mode == "rope":
+        settings["partial_rotary_factor"] = 1.0
+    for key, default in settings.items():
+        saved = saved_params.get(key, default)
+        if saved != params.get(key, default):
+            raise ValueError(f"Resume {filename} with --{key.replace('_', '-')} {saved}")
 
     keys = [
         "best_train_epoch",
@@ -819,6 +665,7 @@ def compute_loss(
     sp: Tokenizer,
     batch: dict,
     is_training: bool,
+    grad_scale: float = 1.0,
 ) -> Tuple[Tensor, MetricsTracker]:
     """
     Compute loss given the model and its inputs.
@@ -827,7 +674,7 @@ def compute_loss(
       params:
         Parameters for training. See :func:`get_params`.
       model:
-        The model for training. It is an instance of Zipformer in our case.
+        The dual-channel ASR and turn model.
       batch:
         A batch of data. See `lhotse.dataset.K2SpeechRecognitionDataset()`
         for the content in it.
@@ -838,45 +685,43 @@ def compute_loss(
      warmup: a floating point value which increases throughout training;
         values >= 1.0 are fully warmed up and have all modules present.
     """
-    device = model.device if isinstance(model, DDP) else next(model.parameters()).device
-    feature = batch["inputs"]
-    # at entry, feature is (N, T, C)
-    if params.use_raw_wav:
-        assert feature.ndim == 2
-    else:
-        assert feature.ndim == 3
-
-    feature = feature.to(device)
-    
-    supervisions = batch["supervisions"]
-
-    if params.use_raw_wav:
-        feature_lens = supervisions["num_samples"].to(device)
-    else:
-        feature_lens = supervisions["num_frames"].to(device)
-
+    device = next(model.parameters()).device
+    features = batch["inputs"].to(device)
+    expected_ndim = 3 if params.get("use_raw_wav") else 4
+    if features.ndim != expected_ndim or features.size(1) != 2:
+        raise ValueError(f"Expected paired {expected_ndim}D inputs, got {features.shape}")
+    feature_lens = batch["input_lens"].to(device)
+    turn_ids = batch["turn_label_id"].to(device)
+    asr_valid = batch["asr_valid"].to(device)
+    texts = batch["supervisions"]["text"]
+    targets = sp.encode([text if valid else "" for text, valid in
+                         zip(texts, batch["asr_valid"].tolist())], out_type=int)
+    y = k2.RaggedTensor(targets)
     batch_idx_train = params.batch_idx_train
     warm_step = params.warm_step
 
-    texts = batch["supervisions"]["text"]
-    y = sp.encode(texts, out_type=int)
-    y = k2.RaggedTensor(y)
+    # Zapformer injects auxiliary gradients during backward, outside the ASR loss.
+    aux_scale = 0.0
+    if is_training and params.get("encoder_type") == "zapformer":
+        aux_scale = params.aux_loss_scale * grad_scale * (0.25 if batch_idx_train > 2000 else 1.0)
 
-    dialogue_state_labels = batch["dialogue_state_labels"]
-    
     with torch.set_grad_enabled(is_training):
-        losses = model(
-            x=feature,
+        losses, outputs = model(
+            x=features,
             x_lens=feature_lens,
             y=y,
             prune_range=params.prune_range,
             am_scale=params.am_scale,
             lm_scale=params.lm_scale,
-            dialogue_state_labels=dialogue_state_labels
+            dialogue_state_labels=turn_ids,
+            asr_valid=asr_valid,
+            return_dialogue_state_outputs=True,
+            encoder_aux_loss_scale=aux_scale,
         )
         simple_loss, pruned_loss, ctc_loss = losses[:3]
+        turn_loss = losses[-1]
 
-        loss = 0.0
+        loss = params.turn_loss_scale * turn_loss
 
         if params.use_transducer:
             s = params.simple_loss_scale
@@ -900,9 +745,10 @@ def compute_loss(
     assert loss.requires_grad == is_training
 
     info = MetricsTracker()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        info["frames"] = (feature_lens // params.subsampling_factor).sum().item()
+    if params.get("use_raw_wav"):
+        info["frames"] = outputs["encoder_frames"].item()
+    else:
+        info["frames"] = (feature_lens.clamp_min(9) // params.subsampling_factor).sum().item()
 
     # Note: We use reduction=sum while computing the loss.
     info["loss"] = loss.detach().cpu().item()
@@ -912,6 +758,12 @@ def compute_loss(
     if params.use_ctc:
         info["ctc_loss"] = ctc_loss.detach().cpu().item()
 
+    turn_valid = turn_ids != -100
+    turn_predictions = outputs["dialogue_state_logits"].detach().argmax(dim=-1)
+    info["turn_loss"] = turn_loss.detach().item()
+    info["turn_count"] = turn_valid.sum().item()
+    info["turn_correct"] = ((turn_predictions == turn_ids) & turn_valid).sum().item()
+    info["asr_count"] = outputs["asr_count"]
     return loss, info
 
 
@@ -939,8 +791,13 @@ def compute_validation_loss(
         tot_loss = tot_loss + loss_info
 
     if world_size > 1:
-        tot_loss.reduce(loss.device)
+        tot_loss.reduce(next(model.parameters()).device)
 
+    if tot_loss["turn_count"]:
+        logging.info("Validation turn accuracy %.2f%% (%d/%d), mean turn loss %.4f",
+                     100 * tot_loss["turn_correct"] / tot_loss["turn_count"],
+                     tot_loss["turn_correct"], tot_loss["turn_count"],
+                     tot_loss["turn_loss"] / tot_loss["turn_count"])
     loss_value = tot_loss["loss"] / tot_loss["frames"]
     if loss_value < params.best_valid_loss:
         params.best_valid_epoch = params.cur_epoch
@@ -1012,7 +869,7 @@ def train_one_epoch(
             params=params,
             optimizer=optimizer,
             scheduler=scheduler,
-            sampler=train_dl.sampler,
+            sampler=None,
             scaler=scaler,
             rank=0,
         )
@@ -1032,6 +889,7 @@ def train_one_epoch(
                     sp=sp,
                     batch=batch,
                     is_training=True,
+                    grad_scale=scaler.get_scale() if params.encoder_type == "zapformer" else 1.0,
                 )
             # summary stats
             tot_loss = (tot_loss * (1 - 1 / params.reset_interval)) + loss_info
@@ -1075,7 +933,7 @@ def train_one_epoch(
                 params=params,
                 optimizer=optimizer,
                 scheduler=scheduler,
-                sampler=train_dl.sampler,
+                sampler=None,
                 scaler=scaler,
                 rank=rank,
             )
@@ -1130,7 +988,7 @@ def train_one_epoch(
                         "train/grad_scale", cur_grad_scale, params.batch_idx_train
                     )
 
-        if batch_idx % params.valid_interval == 0 and not params.print_diagnostics:
+        if (batch_idx + 1) % params.valid_interval == 0 and not params.print_diagnostics:
             logging.info("Computing validation loss")
             valid_info = compute_validation_loss(
                 params=params,
@@ -1149,11 +1007,64 @@ def train_one_epoch(
                     tb_writer, "train/valid_", params.batch_idx_train
                 )
 
+    if not tot_loss["frames"]:
+        raise RuntimeError("The sampler produced no training batches")
+    if (batch_idx + 1) % params.valid_interval:
+        valid_info = compute_validation_loss(params, model, sp, valid_dl, world_size)
+        logging.info("Epoch %s, validation: %s", params.cur_epoch, valid_info)
+        if tb_writer is not None:
+            valid_info.write_summary(tb_writer, "train/valid_", params.batch_idx_train)
+
     loss_value = tot_loss["loss"] / tot_loss["frames"]
     params.train_loss = loss_value
     if params.train_loss < params.best_train_loss:
         params.best_train_epoch = params.cur_epoch
         params.best_train_loss = params.train_loss
+
+
+def load_turn_label_names(path: Path):
+    labels = json.loads(path.read_text(encoding="utf-8"))
+    if not labels or sorted(labels.values()) != list(range(len(labels))):
+        raise ValueError(f"Expected contiguous turn IDs in {path}")
+    return sorted(labels, key=labels.__getitem__)
+
+
+def filter_training_pairs(pair, max_duration):
+    targets, partners = pair
+    targets = targets.filter(
+        lambda cut: cut.duration <= max_duration
+        and (cut.custom["asr_valid"] or cut.custom["turn_label_present"])
+    )
+    ids = {cut.id for cut in targets}
+    if not ids:
+        raise ValueError("No trainable pairs after applying duration and label filters")
+    return targets, partners.filter(lambda cut: cut.id in ids)
+
+
+@torch.inference_mode()
+def predict_batch(model, sp, batch, turn_label_names):
+    """Decode target transcripts and turn labels from the same fused encoder."""
+    device = next(model.parameters()).device
+    encoder_out, lengths, logits = model.encode_for_inference(
+        batch["inputs"].to(device), batch["input_lens"].to(device)
+    )
+    if model.use_transducer:
+        from model.beam_search import greedy_search_batch
+
+        token_ids = greedy_search_batch(model, encoder_out, lengths)
+    else:
+        blank_id = sp.piece_to_id("<blk>")
+        paths = model.ctc_output(encoder_out).argmax(dim=-1)
+        token_ids = [
+            [token for token in path[:length].unique_consecutive().tolist() if token != blank_id]
+            for path, length in zip(paths, lengths.tolist())
+        ]
+    turn_ids = logits.argmax(dim=-1).tolist()
+    return {
+        "text": sp.decode(token_ids),
+        "turn": [turn_label_names[i] for i in turn_ids],
+        "turn_logits": logits,
+    }
 
 
 def run(rank, world_size, args):
@@ -1170,6 +1081,15 @@ def run(rank, world_size, args):
     """
     params = get_params()
     params.update(vars(args))
+    resolve_encoder_defaults(params)
+    if params.use_raw_wav:
+        params.feature_dim = 2 * params.feature_enc_layers[-1][0]
+        params.subsampling_factor = 2
+        for _, _, stride in params.feature_enc_layers:
+            params.subsampling_factor *= stride
+    params.turn_label_names = load_turn_label_names(
+        args.turn_labels or args.smoothconv_fbank_dir.parent / "turn_labels.json"
+    )
 
     fix_random_seed(params.seed)
     if world_size > 1:
@@ -1179,6 +1099,8 @@ def run(rank, world_size, args):
     logging.info("Training started")
 
     if args.tensorboard and rank == 0:
+        from torch.utils.tensorboard import SummaryWriter
+
         tb_writer = SummaryWriter(log_dir=f"{params.exp_dir}/tensorboard")
     else:
         tb_writer = None
@@ -1187,6 +1109,7 @@ def run(rank, world_size, args):
     if torch.cuda.is_available():
         device = torch.device("cuda", rank)
     logging.info(f"Device: {device}")
+    params.use_fp16 = params.use_fp16 and device.type == "cuda"
 
     sp = Tokenizer.load(args.lang, args.lang_type)
 
@@ -1200,8 +1123,6 @@ def run(rank, world_size, args):
     logging.info(params)
 
     logging.info("About to create model")
-    if not params.use_raw_wav:
-        params.feature_dim = 80
     model = get_model(params)
 
     num_param = sum([p.numel() for p in model.parameters()])
@@ -1255,79 +1176,13 @@ def run(rank, world_size, args):
     if params.inf_check:
         register_inf_check_hooks(model)
 
-    def remove_short_and_long_utt(c: Cut):
-        # Keep only utterances with duration between 1 second and 20 seconds
-        #
-        # Caution: There is a reason to select 20.0 here. Please see
-        # ../local/display_manifest_statistics.py
-        #
-        # You should use ../local/display_manifest_statistics.py to get
-        # an utterance duration distribution for your dataset to select
-        # the threshold
-        if c.duration < 1.0 or c.duration > 30.0:
-            # logging.warning(
-            #     f"Exclude cut with ID {c.id} from training. Duration: {c.duration}"
-            # )
-            return False
+    corpus = DualAsrFbankDataModule(args)
+    train_cuts = filter_training_pairs(corpus.train_cuts(), params.max_cut_duration)
 
-        # In pruned RNN-T, we require that T >= S
-        # where T is the number of feature frames after subsampling
-        # and S is the number of tokens in the utterance
-
-        # In ./zipformer.py, the conv module uses the following expression
-        # for subsampling
-        T = ((c.num_frames - 7) // 2 + 1) // 2
-        tokens = sp.encode(c.supervisions[0].text, out_type=str)
-
-        if T < len(tokens):
-            logging.warning(
-                f"Exclude cut with ID {c.id} from training. "
-                f"Number of frames (before subsampling): {c.num_frames}. "
-                f"Number of frames (after subsampling): {T}. "
-                f"Text: {c.supervisions[0].text}. "
-                f"Tokens: {tokens}. "
-                f"Number of tokens: {len(tokens)}"
-            )
-            return False
-
-        return True
-    if params.use_raw_wav:
-        reazonspeech_corpus = DualAsrWavDataModule(args)
-    else:
-        reazonspeech_corpus = DualAsrFbankDataModule(args)
-
-    train_cuts = reazonspeech_corpus.train_cuts()
-
-    train_cuts = train_cuts.filter(remove_short_and_long_utt)
-
-    if params.start_batch > 0 and checkpoints and "sampler" in checkpoints:
-        # We only load the sampler's state dict when it loads a checkpoint
-        # saved in the middle of an epoch
-        sampler_state_dict = checkpoints["sampler"]
-    else:
-        sampler_state_dict = None
-
-    if args.enable_musan:
-        musan_path = Path(args.manifest_dir) / "musan_cuts.jsonl.gz"
-        if musan_path.exists():
-            cuts_musan = load_manifest(musan_path)
-            logging.info(f"Loaded MUSAN manifest from {musan_path}")
-        else:
-            logging.warning(
-                f"MUSAN manifest not found at {musan_path}, disabling MUSAN augmentation"
-            )
-            cuts_musan = None
-    else:
-        cuts_musan = None
-
-    train_dl = reazonspeech_corpus.train_dataloaders(
-        train_cuts,
-        sampler_state_dict=sampler_state_dict,
-        cuts_musan=cuts_musan,
-    )
-
-    valid_cuts = reazonspeech_corpus.valid_cuts()
-    valid_dl = reazonspeech_corpus.valid_dataloaders(valid_cuts)
+    # The eager paired cuts support epoch checkpointing without sampler state.
+    train_dl = corpus.train_dataloaders(train_cuts)
+    valid_cuts = filter_training_pairs(corpus.valid_cuts(), params.max_cut_duration)
+    valid_dl = corpus.valid_dataloaders(valid_cuts)
 
     if not params.print_diagnostics:
         scan_pessimistic_batches_for_oom(
@@ -1378,7 +1233,7 @@ def run(rank, world_size, args):
             model_avg=model_avg,
             optimizer=optimizer,
             scheduler=scheduler,
-            sampler=train_dl.sampler,
+            sampler=None,
             scaler=scaler,
             rank=rank,
         )
@@ -1467,10 +1322,32 @@ def scan_pessimistic_batches_for_oom(
 def main():
     parser = get_parser()
     Tokenizer.add_arguments(parser)
-    DualAsrWavDataModule.add_arguments(parser)
+    DualAsrFbankDataModule.add_arguments(parser)
     
     args = parser.parse_args()
+    if not args.exp_dir:
+        args.exp_dir = "exp_smoothconv_dual"
+        if args.encoder_type != "zipformer":
+            args.exp_dir += f"_{args.encoder_type}"
+        if args.use_raw_wav:
+            args.exp_dir += "_wav"
+        if args.positional_embedding != "relative":
+            args.exp_dir += f"_{args.positional_embedding}"
     args.exp_dir = Path(args.exp_dir)
+    if args.smoothconv_fbank_dir is None:
+        parser.error("--smoothconv-fbank-dir is required")
+    if args.lang is None:
+        parser.error("--lang is required")
+    if args.on_the_fly_feats or args.use_pretrained:
+        parser.error("On-the-fly Fbanks and pretrained encoders are unsupported")
+    frontend = "linear" if args.use_raw_wav else "conv"
+    if args.encoder_embed_type not in (None, frontend):
+        parser.error(f"This input mode requires --encoder-embed-type {frontend}")
+    args.encoder_embed_type = frontend
+    if args.start_batch:
+        parser.error("SmoothConv paired cuts support resume from --start-epoch only")
+    if args.max_cut_duration <= 0 or args.turn_loss_scale <= 0:
+        parser.error("--max-cut-duration and --turn-loss-scale must be positive")
 
     world_size = args.world_size
     assert world_size >= 1

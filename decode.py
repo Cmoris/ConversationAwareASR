@@ -121,7 +121,7 @@ from model.beam_search import (
     modified_beam_search_LODR,
 )
 from data.tokenizer import Tokenizer
-from train import add_model_arguments, get_model, get_params
+from asr_train import add_model_arguments, get_model, get_params
 
 from utils import ContextGraph, LmScorer, NgramLm
 from utils.checkpoint import (
@@ -775,10 +775,6 @@ def decode_dataset(
             ngram_lm=ngram_lm,
             ngram_lm_scale=ngram_lm_scale,
         )
-
-        if batch_idx < 3:
-            debug_batch_outputs(batch, hyps_dict, sp, max_items=5)
-            breakpoint()
 
         for name, hyps in hyps_dict.items():
             this_batch = []

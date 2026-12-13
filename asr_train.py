@@ -52,17 +52,15 @@ from lhotse import load_manifest
 from lhotse.cut import Cut
 from lhotse.dataset.sampling.base import CutSampler
 from lhotse.utils import fix_random_seed
-from model.wav_model import AsrModel
 from model.model import AsrModelFbank
 from model.optim import Eden, ScaledAdam
 from model.scaling import ScheduledFloat
-from model.subsampling import Conv2dSubsampling, LinearSubsampling
+from model.encoders.zipformer import Conv2dSubsampling, LinearSubsampling
 from data.tokenizer import Tokenizer
 from torch import Tensor
 from torch.amp import GradScaler
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.tensorboard import SummaryWriter
-from model.zipformer import Zipformer2
+from model.encoders.zipformer import Zipformer2
 
 from utils import diagnostics
 from utils.checkpoint import load_checkpoint, remove_checkpoints
@@ -653,6 +651,8 @@ def get_model(params: AttributeDict) -> nn.Module:
         decoder = None
         joiner = None
     if params.use_raw_wav:
+        from model.wav_model import AsrModel
+
         model = AsrModel(
             encoder_embed=encoder_embed,
             encoder=encoder,
@@ -942,7 +942,7 @@ def train_one_epoch(
     valid_dl: torch.utils.data.DataLoader,
     scaler: GradScaler,
     model_avg: Optional[nn.Module] = None,
-    tb_writer: Optional[SummaryWriter] = None,
+    tb_writer: Optional["SummaryWriter"] = None,
     world_size: int = 1,
     rank: int = 0,
 ) -> None:
@@ -1162,6 +1162,8 @@ def run(rank, world_size, args):
     logging.info("Training started")
 
     if args.tensorboard and rank == 0:
+        from torch.utils.tensorboard import SummaryWriter
+
         tb_writer = SummaryWriter(log_dir=f"{params.exp_dir}/tensorboard")
     else:
         tb_writer = None
@@ -1257,7 +1259,7 @@ def run(rank, world_size, args):
         # where T is the number of feature frames after subsampling
         # and S is the number of tokens in the utterance
 
-        # In ./zipformer.py, the conv module uses the following expression
+        # In model/encoders/zipformer/zipformer.py, the conv module uses the following expression
         # for subsampling
         T = ((c.num_frames - 7) // 2 + 1) // 2
         tokens = sp.encode(c.supervisions[0].text, out_type=str)

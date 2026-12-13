@@ -1,5 +1,6 @@
 bpe
 cuts
+smoothconv_cuts
 __pycache__
 .vscode
 icefall/

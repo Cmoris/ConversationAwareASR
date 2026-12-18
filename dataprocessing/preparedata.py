@@ -1,6 +1,7 @@
-"""Prepare SmoothConv cuts and manifests without extracting features.
+"""Prepare SmoothConv cuts or continuous SmoothConv/DuplexConv session manifests.
 
-Each annotation produces one cut with one target supervision. Multichannel cuts
+In session mode each stereo recording retains both tracks and frame targets.
+In legacy modes each annotation produces one cut with one target supervision. Multichannel cuts
 keep all synchronized channels. Empty transcripts are retained for event tasks.
 Every utterance has a fixed-length speech_event_labels vector using the global
 class order in speech_event_labels.json, shared by train/dev/test.
@@ -147,15 +148,28 @@ def prepare_recording(annotation_path, data_dir, cut_mode="multichannel",
 
 def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate=16000,
                     text_mode="plain", dev_ratio=0.1, test_ratio=0.1, seed=42,
-                    overwrite=False):
+                    overwrite=False, delay_ms=0):
     data_dir, output_dir = Path(data_dir).resolve(), Path(output_dir).resolve()
     if not data_dir.is_dir():
         raise NotADirectoryError(data_dir)
     annotations = sorted(data_dir.rglob("*.json"))
+    if cut_mode == "session":
+        annotations = [p for p in annotations if not re.search(
+            r"(?:^|[^a-z]|smoothconv)bench(?:mark)?(?:[^a-z]|$)",
+            (data_dir.name + "/" + p.relative_to(data_dir).as_posix()).lower())]
+    elif delay_ms:
+        raise ValueError("--delay-ms requires --cut-mode session")
     if not annotations:
         raise ValueError(f"No JSON annotations found in {data_dir}")
     splits = split_conversations(
         (conversation_id(p.stem) for p in annotations), dev_ratio, test_ratio, seed)
+    if cut_mode == "session":
+        if __package__:
+            from .floor_sessions import write_sessions
+        else:
+            from floor_sessions import write_sessions
+        return write_sessions(data_dir, output_dir, annotations, splits, conversation_id,
+                              sampling_rate, delay_ms, overwrite)
     filenames = [f"{kind}_{split}.jsonl.gz"
                  for split in ("train", "dev", "test")
                  for kind in ("recordings", "supervisions", "smoothconv_cuts")]
@@ -255,9 +269,11 @@ def get_args():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--data-dir", type=Path, required=True,
-                        help="SmoothConv root with paired WAV/JSON files")
+                        help="Root with paired WAV/JSON files")
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--cut-mode", choices=("multichannel", "target"), default="multichannel")
+    parser.add_argument("--cut-mode", choices=("multichannel", "target", "session"), default="multichannel")
+    parser.add_argument("--delay-ms", type=int, default=0,
+                        help="Session boundary confirmation delay in milliseconds")
     parser.add_argument("--sampling-rate", type=int, default=16000,
                         help="Lazy resampling rate; 0 preserves the original rate")
     parser.add_argument("--text-mode", choices=("plain", "raw"), default="raw",

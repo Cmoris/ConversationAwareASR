@@ -31,6 +31,21 @@ python dual_channel_asr_train.py `
 
 ## 数据构建
 
+### v2 双轨连续会话
+
+使用 `--cut-mode session` 为每个 WAV 保存一个完整会话。下面的命令复用本机旧清单中的数据根目录。请将输出放在原始语料目录外。
+
+```powershell
+$root = (Get-Content dataprocessing/smoothconv_cuts/prepare_summary.json -Raw | ConvertFrom-Json).data_dir
+python -m dataprocessing.preparedata --data-dir $root --output-dir dataprocessing/floor_v2 --cut-mode session --delay-ms 160
+python -m dataprocessing.train_bpe_model --lang-dir dataprocessing/bpe_v2 --transcript dataprocessing/floor_v2/session_train.txt --model-type bpe --vocab-size 5000 --floor-symbols
+```
+
+- 输入为同名 JSON/WAV 对，支持 SmoothConv 的 `instances` 和解包后的 DuplexConv `wavInfo` 或顶层 `asr`。先按文件名去掉 `_seg数字...` 后的会话 ID 划分，再筛选。路径中带 Bench 或 Benchmark 标识的评测集会跳过。使用前仍需隔离改名的评测样本并排查跨库重复音频。增删源文件可能改变划分，请保存 `session_summary.json` 中的分组。
+- `sessions_{train,dev,test}.jsonl.gz` 每行包含可由 `lhotse.Recording.from_dict` 读取的 recording、按 A/B 排列的 tracks 和 asr_targets，以及按结束时间归约的参考 events。区间为左闭右开的整数毫秒。训练词表只读取训练集逐句文本。旧版单句训练器仍使用下方流程。
+- `boundary`、`turn_ids`、`vad` 均为 [完整帧数, 2]，`vap` 为 [完整帧数]。步长 40 ms，-100 表示忽略。延迟只影响边界和 Turn 帧位置，默认 0 ms。无可靠 VAD 时屏蔽活动和未来标签。所有监督字段仅供计算目标或评估。
+- 含脱敏区间的录音整条排除。SmoothConv 每轨需有一位已知说话人且两轨不同，未知说话人不计入身份集合。DuplexConv 排除句内明确标注多人的录音，句内身份无法确认整轨身份。汇总文件记录各场景统计、原始类别和筛除原因。
+
 ### 1. 从原始标注生成 Lhotse 清单
 
 ```mermaid

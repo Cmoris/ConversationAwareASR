@@ -55,6 +55,8 @@ def get_args():
         help="Vocabulary size for BPE training",
     )
     parser.add_argument("--model-type", choices=("unigram", "bpe"), default="unigram")
+    parser.add_argument("--floor-symbols", action="store_true",
+                        help="Register the four Turn markers and <seg> as atomic pieces")
     parser.add_argument(
         "--user-defined-symbol", action="append", default=[],
         help="Keep this literal as one token. Repeat the option for multiple symbols.",
@@ -87,7 +89,14 @@ def main():
     character_coverage = 1.0
     input_sentence_size = 100000000
 
+    if args.floor_symbols:
+        if __package__:
+            from .floor_sessions import SYMBOLS
+        else:
+            from floor_sessions import SYMBOLS
+        args.user_defined_symbol.extend(SYMBOLS)
     user_defined_symbols = list(dict.fromkeys(["<blk>", "<sos/eos>", *args.user_defined_symbol]))
+    lang_dir.mkdir(parents=True, exist_ok=True)
     unk_id = 2
     # Note: unk_id is fixed to 2.
     # If you change it, you should also change other
@@ -108,6 +117,8 @@ def main():
             eos_id=-1,
         )
     else:
+        if args.floor_symbols:
+            raise FileExistsError(f"{model_file} exists. Choose a new --lang-dir for v2.")
         print(f"{model_file} exists - skipping")
         return
 

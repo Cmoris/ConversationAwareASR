@@ -1,15 +1,8 @@
-"""Chunked target ASR and Turn decoding. Partial hypotheses may be revised.
-
-Causal Fbank encoders reuse their caches. The dialogue attention is bidirectional,
-so its inputs and ASR hypotheses are revisited for every emitted prefix. For
-waveform group normalization or non-causal checkpoints, replay the observed
-prefix without future samples. This script simulates arrivals from cuts/files.
-"""
+"""Replay v2 stereo sessions. Prefix hypotheses may change until EOF."""
 
 import logging
 
 import torch
-import torch.nn.functional as F
 
 import dual_decode as offline
 
@@ -22,56 +15,65 @@ def get_parser():
     return parser
 
 
-def cached_states(model, x, params):
-    """Yield (consumed Fbank frames, final, accumulated valid encoder output)."""
-    device = x.device
+def cached_chunks(model, x, params):
+    """Yield only the two new track states at each complete 40 ms step."""
     chunk = int(params.chunk_size)
     left = int(params.left_context_frames)
-    if chunk <= 0 or left <= 0 or left % chunk:
-        raise ValueError("Cached decoding requires positive chunk size and a positive "
-                         "left context divisible by chunk size, e.g. 32 and 256")
+    if chunk != 2 or left <= 0 or left % chunk:
+        raise ValueError("Cached session decoding needs a 2-frame chunk and even left context")
+    device = x.device
     encoder, frontend = model.encoder, model.encoder_embed
-    zap = params.encoder_type == "zapformer"
-    if zap:
-        states = encoder.get_init_caches(1, device)
-        cache = frontend.get_init_cache(1, device)
+    if params.encoder_type == "zapformer":
+        states = encoder.get_init_caches(2, device)
+        cache = frontend.get_init_cache(2, device)
     else:
-        states = encoder.get_init_states(1, device)
-        cache = frontend.get_init_states(1, device)
+        states = encoder.get_init_states(2, device)
+        cache = frontend.get_init_states(2, device)
 
     n = x.size(2)
-    # Both frontends reduce T to (T-7)//2. Zipformer additionally looks
-    # ahead three projected frames for the ConvNeXt depthwise convolution.
-    total = (max(9, n) - 7) // 2
-    window = 2 * chunk + (7 if zap else 13)
-    history = []
-    for offset in range(0, total, chunk):
-        start = 2 * offset
-        end = min(start + window, n)
-        valid = min(chunk, total - offset)
-        final = offset + valid == total
-        if end - start == window:
-            inputs = x[:, :, start:end].transpose(1, 2).flatten(2)
-            embedded, _, cache = frontend.streaming_forward(
-                inputs, torch.tensor([window], device=device), cache
-            )
-        else:
-            # At EOF use the frontend's own right boundary padding. Extra
-            # synthetic Fbank frames would change its convolution outputs.
-            inputs, lens = model._prepare_encoder_input(x, torch.tensor([n], device=device))
-            all_frames, _ = frontend(inputs, lens)
-            embedded = all_frames[:, offset:offset + valid]
-            embedded = F.pad(embedded, (0, 0, 0, chunk - valid))
-        positions = torch.arange(-left, chunk, device=device)
-        mask = ((positions < -offset) | (positions >= valid)).unsqueeze(0)
-        out, lengths, states = encoder.streaming_forward(
-            embedded.transpose(0, 1), torch.tensor([valid], device=device),
-            states, mask, position_offset=offset,
+    inputs, _ = model._prepare_lanes(x, torch.tensor([n], device=device))
+    window = 2 * chunk + 7 + 2 * model.frontend_lookahead
+    interaction_cache = None
+    positions = torch.arange(-left, chunk, device=device)
+    for start in range(0, n, 2 * chunk):
+        embedded, lengths, cache = frontend.streaming_forward(
+            inputs[:, start:start + window], torch.full((2,), window, device=device), cache
         )
-        history.append(out[:int(lengths[0])].transpose(0, 1))
-        # Zipformer lookahead can reach EOF just before a final short chunk.
-        if end < n or final:
-            yield end, final, torch.cat(history, dim=1)
+        offset = start // 2
+        mask = (positions < -offset).expand(2, -1)
+        out, lengths, states = encoder.streaming_forward(
+            embedded.transpose(0, 1), lengths, states, mask, position_offset=offset,
+        )
+        outputs, interaction_cache = model.interact(
+            out.transpose(0, 1).unsqueeze(0), lengths[:1], interaction_cache
+        )
+        end = start + 2 * chunk
+        yield end, end == n, outputs["encoder_out"]
+
+
+def cached_states(model, x, params, *, final_only=False):
+    """Accumulate prefixes for RNN-T search, which expects a full encoder sequence."""
+    history = []
+    for end, final, chunk in cached_chunks(model, x, params):
+        history.append(chunk)
+        if final or not final_only:
+            yield end, final, torch.cat(history, dim=2)
+
+
+def cached_ctc(model, sp, params, x, final_only):
+    """Carry the last raw CTC symbol across packets, separately for A and B."""
+    previous = [params.blank_id, params.blank_id]
+    tokens = [[], []]
+    for end, final, chunk in cached_chunks(model, x, params):
+        paths = model.ctc_output(chunk[0]).argmax(-1).tolist()
+        for channel, path in enumerate(paths):
+            for token in path:
+                if token != previous[channel] and token != params.blank_id:
+                    tokens[channel].append(token)
+                previous[channel] = token
+        if final or not final_only:
+            result, = offline.format_tracks(sp, params, tokens)
+            yield dict(result, final=final, input_frames=end, stream_mode="cached")
 
 
 def decode_batch(model, sp, params, args, batch):
@@ -81,7 +83,7 @@ def decode_batch(model, sp, params, args, batch):
     cached = cached and args.stream_mode != "prefix"
     step = int(params.chunk_size)
     if step <= 0:
-        raise ValueError("Streaming requires a positive --chunk-size, e.g. 32")
+        raise ValueError("Streaming requires a positive --chunk-size, e.g. 2")
     if params.use_raw_wav:
         for _, _, stride in params.feature_enc_layers:
             step *= stride
@@ -90,22 +92,24 @@ def decode_batch(model, sp, params, args, batch):
 
     for i, n in enumerate(batch["input_lens"].tolist()):
         x = batch["inputs"][i:i + 1, :, :n].to(args.device)
-        if cached:
-            for end, final, history in cached_states(model, x, params):
-                if args.final_only and not final:
-                    continue
-                lengths = torch.tensor([history.size(1)], device=x.device)
-                enc, lens, logits, _, _ = model.fuse_encoder_outputs(history, lengths)
-                result, = offline.recognize(model, sp, params, args, enc, lens, logits)
+        if cached and args.decoding_method == "ctc":
+            for result in cached_ctc(model, sp, params, x, args.final_only):
+                yield i, result
+        elif cached:
+            for end, final, history in cached_states(model, x, params, final_only=args.final_only):
+                lengths = torch.tensor([history.size(2)], device=x.device)
+                result, = offline.recognize(model, sp, params, args, history, lengths)
                 yield i, dict(result, final=final, input_frames=end, stream_mode="cached")
         else:
             ends = [n] if args.final_only else range(step, n + step, step)
             for end in ends:
                 end = min(n, end)
-                encoded = model.encode_for_inference(
+                encoded = model.encode_dual(
                     x[:, :, :end], torch.tensor([end], device=x.device)
                 )
-                result, = offline.recognize(model, sp, params, args, *encoded)
+                result, = offline.recognize(
+                    model, sp, params, args, encoded["encoder_out"], encoded["lengths"]
+                )
                 unit = "input_samples" if params.use_raw_wav else "input_frames"
                 yield i, dict(result, final=end == n, stream_mode="prefix", **{unit: end})
 

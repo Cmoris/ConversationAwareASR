@@ -12,11 +12,7 @@ from .wav_model import ConvFeatureExtractionModel, GradMultiply
 
 
 class DualAsrModelWav(DualAsrModelFbank):
-    """Input [B, 2, samples] in target/partner order with one length per pair.
-
-    Both lanes share convolution weights. The projection consumes their ordered
-    concatenation, preserving the target identity for both task heads.
-    """
+    """Shared waveform front end for [B, 2, samples] with one length per pair."""
 
     def __init__(
         self,
@@ -32,16 +28,18 @@ class DualAsrModelWav(DualAsrModelFbank):
         use_transducer: bool = True,
         use_ctc: bool = False,
         use_attention_decoder: bool = False,
-        use_dialogue_state_classifier: bool = True,
-        num_dialogue_states: int = 6,
-        num_audio_selectors: int = 2,
-        selector_num_heads: int = 4,
-        selector_dropout: float = 0.1,
-        use_selected_encoder_for_asr: bool = True,
+        interaction_heads: int = 4,
+        interaction_dropout: float = 0.1,
         feature_grad_mult: float = 0.1,
         feature_enc_layers: Optional[List[Tuple[int, int, int]]] = None,
+        interaction_layers: int = 4,
+        history_frames: int = 100,
+        long_history_steps: int = 150,
     ):
         super().__init__(
+            interaction_layers=interaction_layers,
+            history_frames=history_frames,
+            long_history_steps=long_history_steps,
             encoder_embed=encoder_embed,
             encoder=encoder,
             decoder=decoder,
@@ -53,12 +51,8 @@ class DualAsrModelWav(DualAsrModelFbank):
             use_transducer=use_transducer,
             use_ctc=use_ctc,
             use_attention_decoder=use_attention_decoder,
-            use_dialogue_state_classifier=use_dialogue_state_classifier,
-            num_dialogue_states=num_dialogue_states,
-            num_audio_selectors=num_audio_selectors,
-            selector_num_heads=selector_num_heads,
-            selector_dropout=selector_dropout,
-            use_selected_encoder_for_asr=use_selected_encoder_for_asr,
+            interaction_heads=interaction_heads,
+            interaction_dropout=interaction_dropout,
         )
         if feature_enc_layers is None:
             feature_enc_layers = [(feature_dim, 10, 5)] + [(feature_dim, 3, 2)] * 4
@@ -67,14 +61,15 @@ class DualAsrModelWav(DualAsrModelFbank):
             raise ValueError("feature_dim must match the final waveform convolution width")
         self.feature_enc_layers = feature_enc_layers
         self.feature_grad_mult = feature_grad_mult
-        self.feature_extractor = ConvFeatureExtractionModel(conv_layers=feature_enc_layers)
-        self.layer_norm = nn.LayerNorm(feature_dim)
-        # Also support callers that supply a single-lane projection or a Conv2d frontend.
-        input_dim = getattr(encoder_embed, "in_channels", 2 * feature_dim)
-        self.channel_projection = (
-            nn.Identity() if input_dim == 2 * feature_dim
-            else nn.Linear(2 * feature_dim, input_dim)
+        # Per-frame normalization avoids leaking later samples into earlier frames.
+        self.feature_extractor = ConvFeatureExtractionModel(
+            conv_layers=feature_enc_layers, mode="layer_norm"
         )
+        self.layer_norm = nn.LayerNorm(feature_dim)
+        # The existing waveform encoder projection expects two feature widths.
+        self.input_width = getattr(encoder_embed, "in_channels", feature_dim)
+        if self.input_width < feature_dim:
+            raise ValueError("Waveform feature width exceeds the encoder input width")
         # Invert each unpadded convolution to retain short backchannels.
         self.min_samples = 9 if hasattr(encoder_embed, "conv") else 1
         for _, kernel, stride in reversed(feature_enc_layers):
@@ -101,12 +96,16 @@ class DualAsrModelWav(DualAsrModelFbank):
                 features = GradMultiply.apply(features, self.feature_grad_mult)
         return features.unflatten(0, (batch, 2)), lengths[::2]
 
-    def _prepare_encoder_input(self, x, x_lens):
+    def _prepare_lanes(self, x, x_lens):
+        # The first convolutional output ends at 20 ms, the second at 40 ms.
+        left = self.min_samples - 320
+        x = F.pad(x, (left, 0))
+        x_lens = x_lens + left
         features, lengths = self.forward_features(x, x_lens)
-        features = self.layer_norm(features.transpose(2, 3))
-        features = features.transpose(1, 2).flatten(2)
-        features = self.channel_projection(features)
-        # The encoder builds its padding mask from the longest valid sequence.
+        features = self.layer_norm(features.flatten(0, 1).transpose(1, 2))
         features = features[:, :lengths.max()]
+        if features.size(-1) != self.input_width:
+            features = F.pad(features, (0, self.input_width - features.size(-1)))
+        lengths = lengths.repeat_interleave(2)
         padding = torch.arange(features.size(1), device=x.device) >= lengths[:, None]
         return features.masked_fill(padding.unsqueeze(-1), 0.0), lengths

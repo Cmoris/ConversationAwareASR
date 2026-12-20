@@ -1,4 +1,6 @@
 import argparse
+import gzip
+import json
 from collections import defaultdict
 import inspect
 import logging
@@ -8,7 +10,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
-from lhotse import CutSet, Fbank, FbankConfig, load_manifest_lazy
+from lhotse import CutSet, Fbank, FbankConfig, Recording, load_manifest_lazy
 from lhotse.dataset import (
     DynamicBucketingSampler,
     K2SpeechRecognitionDataset,
@@ -18,6 +20,87 @@ from lhotse.dataset import (
 from lhotse.dataset.input_strategies import AudioSamples, OnTheFlyFeatures, PrecomputedFeatures
 from lhotse.dataset.collation import collate_features
 from torch.utils.data import DataLoader
+
+
+def session_features(audio, use_raw_wav):
+    """Convert stereo 16 kHz samples to complete 40 ms intervals."""
+    frames = audio.size(-1) // 640
+    if frames == 0:
+        raise ValueError("Expected at least 40 ms of audio")
+    audio = audio[:, :frames * 640]
+    if use_raw_wav:
+        return audio
+    from torchaudio.compliance.kaldi import fbank
+
+    # End the first 25 ms analysis window at 10 ms.
+    audio = F.pad(audio, (240, 0))
+    return torch.stack([
+        fbank(audio, channel=c, num_mel_bins=80, sample_frequency=16000,
+              snip_edges=True, dither=0., subtract_mean=False) for c in (0, 1)
+    ])
+
+
+class FloorSessions(torch.utils.data.Dataset):
+    """One synchronized session per batch. Keep only fields used by the model."""
+
+    def __init__(self, directory, split, use_raw_wav=False, *, augment=True):
+        self.use_raw_wav = use_raw_wav
+        self.train = augment and split == "train"
+        self.rows = []
+        with gzip.open(directory / f"sessions_{split}.jsonl.gz", "rt", encoding="utf-8") as stream:
+            for line in stream:
+                row = json.loads(line)
+                if row["frame_ms"] != 40:
+                    raise ValueError("Expected a 40 ms frame grid")
+                texts = row["asr_targets"]
+                labels = {"boundary": torch.tensor(row["boundary"], dtype=torch.int8)}
+                labels["vad"] = torch.tensor(row["vad"], dtype=torch.float32)
+                labels["vap"] = torch.tensor(row["vap"], dtype=torch.long)
+                n = len(labels["boundary"])
+                if (len(texts) != 2 or labels["boundary"].shape != (n, 2)
+                        or labels["vad"].shape != (n, 2) or labels["vap"].shape != (n,)):
+                    raise ValueError("Expected dual tracks and aligned boundary, VAD and VAP")
+                self.rows.append((Recording.from_dict(row["recording"]), texts, labels))
+        if not self.rows:
+            raise ValueError(f"Empty {split} session manifest")
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, index):
+        rec, texts, labels = self.rows[index]
+        if rec.sampling_rate != 16000 or rec.channel_ids != [0, 1]:
+            raise ValueError(f"{rec.id}: expected stereo 16 kHz audio")
+        audio = torch.from_numpy(rec.load_audio())
+        frames = audio.size(-1) // 640
+        # Manifest duration rounds to ms. Never invent a last acoustic frame.
+        if abs(len(labels["boundary"]) - frames) > 1 or not frames:
+            raise ValueError(f"{rec.id}: audio and frame labels disagree")
+        frames = min(frames, len(labels["boundary"]))
+        features = session_features(audio[:, :frames * 640], self.use_raw_wav)
+        length = features.size(1)
+        labels = {k: v[:frames] for k, v in labels.items()}
+        if self.train and torch.rand(()) < .5:
+            features, texts = features.flip(0), texts[::-1]
+            vap = labels.pop("vap")
+            labels = {k: v.flip(1) for k, v in labels.items()}
+            labels["vap"] = torch.where(vap < 0, vap, ((vap & 15) << 4) | (vap >> 4))
+        return dict(ids=rec.id, inputs=features, input_lens=length, supervisions={"text": texts}, **labels)
+
+    @staticmethod
+    def collate(items):
+        # Default collation transposes lists of strings into channel-major tuples.
+        batch = torch.utils.data.default_collate(items)
+        batch["supervisions"]["text"] = [
+            text for item in items for text in item["supervisions"]["text"]
+        ]
+        return batch
+
+    def loader(self, rank, world_size, seed):
+        sampler = torch.utils.data.DistributedSampler(
+            self, num_replicas=world_size, rank=rank, shuffle=self.train, seed=seed)
+        return DataLoader(self, sampler=sampler, batch_size=1, collate_fn=self.collate)
+
 
 def str2bool(value):
     # Keep data loading independent of the ASR decoder dependencies.

@@ -169,12 +169,13 @@ def reference_events(tracks):
     return events
 
 
-def prepare_session(path, root, group, sampling_rate=16000, delay_ms=0):
+def prepare_session(path, root, group, sampling_rate=16000, delay_ms=0, recording=None):
     if delay_ms < 0:
         raise ValueError("delay must be nonnegative")
     session = path.relative_to(root).with_suffix("").as_posix()
-    wav = path.with_suffix(".wav")
-    recording = Recording.from_file(wav.resolve(), recording_id=session)
+    if recording is None:
+        wav = path.with_suffix(".wav")
+        recording = Recording.from_file(wav.resolve(), recording_id=session)
     if recording.channel_ids != [0, 1]:
         raise Excluded("not_stereo")
     obj = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -222,7 +223,7 @@ def update_stats(stats, session):
             stats["unknown_speaker"] += (s["raw"].get("attributes") or {}).get("speaker") == "unknown"
 
 
-def write_sessions(root, output, paths, splits, group_id, rate, delay, overwrite):
+def write_sessions(root, output, paths, splits, group_id, rate, delay, overwrite, recordings=None):
     """Keep at most one session in memory. Publish only after successful parsing."""
     if delay < 0:
         raise ValueError("delay must be nonnegative")
@@ -242,7 +243,10 @@ def write_sessions(root, output, paths, splits, group_id, rate, delay, overwrite
                 group = group_id(path.stem)
                 split = splits[group]
                 try:
-                    session = prepare_session(path, root, group, rate, delay)
+                    if recordings is not None and path not in recordings:
+                        raise Excluded("missing_audio")
+                    recording = recordings[path] if recordings is not None else None
+                    session = prepare_session(path, root, group, rate, delay, recording)
                 except Excluded as exc:
                     excluded[str(exc)].append(path.relative_to(root).as_posix())
                     continue

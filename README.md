@@ -14,7 +14,15 @@ python dual_channel_asr_train.py --help
 
 ### 1.1 生成会话清单
 
-将示例路径换成 SmoothConv 或 DuplexConv 的根目录。脚本递归查找 JSON，每份标注与同目录下的同名双声道 WAV 配对，例如 `scene/call_seg1.json` 和 `scene/call_seg1.wav`。输出目录应放在语料目录之外。
+使用 SmoothConv 时，可在 Bash 中一并生成会话清单和 BPE 词表。脚本的输出目录与默认训练脚本一致。小语料可在数据路径后传入词表大小，例如 `1000`。
+
+```bash
+bash scripts/prepare_smoothconv.sh /path/to/SmoothConv
+```
+
+使用该脚本后可直接跳到第 1.3 节。以下命令也可以分步执行，便于单独调整数据划分和词表参数。
+
+使用分步命令时，下面以 SmoothConv 为例。默认模式会递归查找 JSON，并与同目录下的同名双声道 WAV 配对，例如 `scene/call_seg1.json` 和 `scene/call_seg1.wav`。输出目录应放在语料目录之外。
 
 ```bash
 python -m dataprocessing.preparedata \
@@ -66,6 +74,32 @@ bash scripts/dual_channel_asr_train.sh
 ```powershell
 python dual_channel_asr_train.py --session-dir dataprocessing/floor_v2 --lang dataprocessing/bpe_v2 --lang-type bpe --floor-scheme C --exp-dir zipformer/exp_floor_v2 --num-epochs 1 --base-lr 1e-4 --use-fp16 true
 ```
+
+### 1.4 构建 DuplexConv
+
+直接传入本地 DuplexConv 根目录。脚本从 `Edu`、`edu`、`none_Edu` 等子目录读取现有 JSON 和 `audios/`。[DuplexConv 官方文件目录](https://huggingface.co/datasets/qualialabsAI/DuplexConv/tree/main)
+
+```text
+DuplexConv/
+└── none_Edu/                     # Edu 和 edu 同样处理
+    ├── audios/
+    │   └── none_Edu_0001.tar
+    └── jsons/
+        └── .../*.json
+```
+
+脚本在同一数据子目录内按文件名主体匹配 JSON 与 WAV。`audios` 可存放官方未压缩 TAR 分片，也可存放已解压的 WAV。TAR 清单通过 Lhotse 的 `shar_ptr` 按字节范围读取音频，训练时需保持分片路径和内容可用。缺失音频的标注记录在 `session_summary.json` 的 `excluded.missing_audio`。在大小写不敏感的文件系统上，可以将 `Edu` 和 `edu` 保存在不同名称的子目录中，各自保留自己的 `audios` 与 JSON。
+
+```bash
+bash scripts/prepare_duplexconv.sh /path/to/DuplexConv
+
+bash scripts/dual_channel_asr_train.sh \
+  --session-dir dataprocessing/duplexconv_floor_v2 \
+  --lang dataprocessing/duplexconv_bpe_v2 \
+  --exp-dir zipformer/exp_floor_duplexconv
+```
+
+构建脚本的第二个参数可调整 BPE 词表大小，默认 5000。
 
 ## 2. 一条会话如何变成训练目标
 

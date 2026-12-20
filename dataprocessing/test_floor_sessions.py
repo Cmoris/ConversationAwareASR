@@ -3,6 +3,7 @@
 import gzip
 import json
 from pathlib import Path
+import tarfile
 import tempfile
 import unittest
 import wave
@@ -81,6 +82,40 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(session["boundary"][49], [0, 1])
         self.assertEqual(session["vap"], [240] * 25 + [-100] * 50)
         self.assertIsNone(normalize_turn("<|not_complete|>"))
+
+    def test_duplex_official_layout(self):
+        from lhotse import Recording
+        from lhotse.shar.lazy_pointer import close_all
+
+        self.addCleanup(close_all)
+        info = dict(wavInfo=dict(
+            nTrack=2, fs=16000, timeLenInSec=3,
+            asr=[[dict(startInMs=0, endInMs=400, txt="hello", state="<|complete|>")], []],
+        ))
+        for domain in ("Edu", "none_Edu"):
+            self.pair(f"{domain}/sample", info)
+            root = self.root / domain
+            (root / "audios").mkdir()
+            (root / "jsons").mkdir()
+            (root / "sample.json").rename(root / "jsons/sample.json")
+        edu = self.root / "Edu"
+        with tarfile.open(edu / "audios/shard.tar", "w") as shard:
+            shard.add(edu / "sample.wav", arcname="conversation/sample.wav")
+        (edu / "sample.wav").unlink()
+        chat = self.root / "none_Edu"
+        (chat / "sample.wav").rename(chat / "audios/sample.wav")
+        (chat / "jsons/missing.json").write_text(json.dumps(info), encoding="utf8")
+
+        summary = prepare_dataset(self.root, self.output, cut_mode="session", duplex_layout=True)
+        self.assertEqual(summary["excluded"]["missing_audio"], ["none_Edu/jsons/missing.json"])
+        with gzip.open(self.output / "sessions_train.jsonl.gz", "rt", encoding="utf8") as f:
+            rows = [json.loads(line) for line in f]
+        self.assertEqual(len(rows), 2)
+        for row, source in zip(rows, ("shar_ptr", "file")):
+            rec = Recording.from_dict(row["recording"])
+            self.assertEqual(rec.sources[0].type, source)
+            self.assertEqual(rec.load_audio().shape, (2, 48000))
+            self.assertEqual(row["asr_targets"], ["hello<complete>", ""])
 
     def test_activity_alignment(self):
         def targets(flags, width=40):

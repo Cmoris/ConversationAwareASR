@@ -148,11 +148,17 @@ def prepare_recording(annotation_path, data_dir, cut_mode="multichannel",
 
 def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate=16000,
                     text_mode="plain", dev_ratio=0.1, test_ratio=0.1, seed=42,
-                    overwrite=False, delay_ms=0):
+                    overwrite=False, delay_ms=0, duplex_layout=False):
     data_dir, output_dir = Path(data_dir).resolve(), Path(output_dir).resolve()
     if not data_dir.is_dir():
         raise NotADirectoryError(data_dir)
-    annotations = sorted(data_dir.rglob("*.json"))
+    if duplex_layout:
+        if cut_mode != "session":
+            raise ValueError("--duplex-layout requires --cut-mode session")
+        domains = [p for p in data_dir.iterdir() if p.is_dir() and (p / "audios").is_dir()]
+        annotations = sorted(path for domain in domains for path in domain.rglob("*.json"))
+    else:
+        annotations = sorted(data_dir.rglob("*.json"))
     if cut_mode == "session":
         annotations = [p for p in annotations if not re.search(
             r"(?:^|[^a-z]|smoothconv)bench(?:mark)?(?:[^a-z]|$)",
@@ -168,8 +174,15 @@ def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate
             from .floor_sessions import write_sessions
         else:
             from floor_sessions import write_sessions
+        recordings = None
+        if duplex_layout:
+            if __package__:
+                from .duplex_layout import index_recordings
+            else:
+                from duplex_layout import index_recordings
+            recordings = index_recordings(data_dir, annotations)
         return write_sessions(data_dir, output_dir, annotations, splits, conversation_id,
-                              sampling_rate, delay_ms, overwrite)
+                              sampling_rate, delay_ms, overwrite, recordings)
     filenames = [f"{kind}_{split}.jsonl.gz"
                  for split in ("train", "dev", "test")
                  for kind in ("recordings", "supervisions", "smoothconv_cuts")]
@@ -282,6 +295,8 @@ def get_args():
     parser.add_argument("--test-ratio", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--duplex-layout", action="store_true",
+                        help="Find WAVs in each DuplexConv domain's audios directory and TAR shards")
     args = parser.parse_args()
     if args.sampling_rate < 0:
         parser.error("--sampling-rate must be nonnegative")

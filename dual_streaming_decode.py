@@ -10,7 +10,6 @@ prefix without future samples. This script simulates arrivals from cuts/files.
 import logging
 
 import torch
-import torch.nn.functional as F
 
 import dual_decode as offline
 
@@ -65,9 +64,10 @@ def cached_states(model, x, params):
             inputs, lens = model._prepare_encoder_input(x, torch.tensor([n], device=device))
             all_frames, _ = frontend(inputs, lens)
             embedded = all_frames[:, offset:offset + valid]
-            embedded = F.pad(embedded, (0, 0, 0, chunk - valid))
-        positions = torch.arange(-left, chunk, device=device)
-        mask = ((positions < -offset) | (positions >= valid)).unsqueeze(0).expand(2, -1)
+        # Keep a short final chunk unpadded: the encoder repeats its last frame
+        # when downsampling, whereas zero padding would leak into valid frames.
+        positions = torch.arange(-left, valid, device=device)
+        mask = (positions < -offset).unsqueeze(0).expand(2, -1)
         out, lengths, states = encoder.streaming_forward(
             embedded.transpose(0, 1), torch.tensor([valid, valid], device=device),
             states, mask, position_offset=offset,
@@ -75,7 +75,7 @@ def cached_states(model, x, params):
         history.append(out[:int(lengths[0])].transpose(0, 1))
         # Zipformer lookahead can reach EOF just before a final short chunk.
         if end < n or final:
-            yield end, final, torch.cat(history, dim=1).unsqueeze(0)
+            yield n if final else end, final, torch.cat(history, dim=1).unsqueeze(0)
 
 
 def decode_batch(model, sp, params, args, batch):

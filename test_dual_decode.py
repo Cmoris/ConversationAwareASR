@@ -42,8 +42,14 @@ class TestDualDecode(unittest.TestCase):
                 original, lens = model._prepare_encoder_input(x, torch.tensor([103]))
                 full, _ = model.forward_encoder(original, lens)
                 torch.testing.assert_close(encoded, full.unflatten(0, (1, 2)), atol=1e-5, rtol=1e-5)
-                for n in (4, 40, 42, 100):
+                # Include odd and partial final chunks, and an unused last frame (72).
+                for n in (4, 40, 41, 42, 72, 73, 77, 100, 101):
                     parts = list(streaming.cached_states(model, x[:, :, :n], p))
+                    original, lens = model._prepare_encoder_input(x[:, :, :n], torch.tensor([n]))
+                    full, _ = model.forward_encoder(original, lens)
+                    torch.testing.assert_close(parts[-1][2], full.unflatten(0, (1, 2)),
+                                               atol=1e-5, rtol=1e-5)
+                    self.assertEqual(parts[-1][0], n)
                     self.assertEqual(sum(c[1] for c in parts), 1)
                     self.assertEqual(parts[-1][2].size(2), ((max(9, n) - 7) // 2 + 1) // 2)
                     self.assertTrue(parts[-1][2].isfinite().all())

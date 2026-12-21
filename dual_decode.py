@@ -1,20 +1,20 @@
-"""Decode both tracks and their Turn tokens from a v2 session or stereo WAV.
+"""Decode the transcript and turn label of each channel from SmoothConv pairs or a stereo WAV.
 
+Example: python dual_decode.py --exp-dir zipformer/exp --epoch 30 --split test
 Use only trusted local training checkpoints (they contain pickled training metadata).
 """
 
 import argparse
-import hashlib
-from itertools import islice
 import json
 import logging
 from pathlib import Path
 
 import torch
-from lhotse import Recording
+from lhotse import Fbank, FbankConfig, Recording
+from lhotse.dataset import SimpleCutSampler
 from torch.utils.data import DataLoader
 
-from data.dual_channel_datamodule import FloorSessions, session_features
+from data.dual_channel_datamodule import SmoothConvDyadicDataset, load_smoothconv_dyads
 from data.tokenizer import Tokenizer
 from dual_channel_asr_train import get_model, get_parser as training_parser
 from model.beam_search import greedy_search_batch, modified_beam_search
@@ -25,7 +25,7 @@ from utils.utils import AttributeDict, str2bool
 
 def get_parser():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--exp-dir", type=Path, default=Path("zipformer/exp_floor_v2"))
+    parser.add_argument("--exp-dir", type=Path, default=Path("zipformer/exp"))
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--checkpoint", type=Path, help="Explicit single checkpoint")
     source.add_argument("--epoch", type=int, help="Default: latest epoch in exp-dir")
@@ -33,12 +33,13 @@ def get_parser():
     parser.add_argument("--use-averaged-model", type=str2bool, default=False,
                         help="Use cumulative model_avg differences over the last --avg epochs")
     parser.add_argument("--lang", type=Path, help="Override the checkpoint tokenizer directory")
-    parser.add_argument("--lang-type", choices=["bpe"])
-    parser.add_argument("--session-dir", type=Path)
+    parser.add_argument("--lang-type", choices=["bpe", "char"])
+    parser.add_argument("--smoothconv-fbank-dir", type=Path)
     parser.add_argument("--split", choices=["dev", "test", "train"], default="test")
     parser.add_argument("--wav", type=Path, help="Decode a single stereo utterance instead of a split")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--max-duration", type=float, default=60.0, help="Batch duration in seconds")
     parser.add_argument("--limit", type=int, help="Decode at most this many utterances")
     parser.add_argument("--decoding-method", choices=["greedy_search", "modified_beam_search", "ctc"],
                         help="Defaults to RNN-T greedy when available, otherwise CTC")
@@ -71,8 +72,8 @@ def load_model(args):
     path = select_checkpoint(args)
     logging.info("Loading %s", path)
     saved = torch.load(path, map_location="cpu", weights_only=False)
-    if "model" not in saved or "turn_token_ids" not in saved:
-        raise ValueError("Expected a dual_channel_asr_train.py checkpoint with turn_token_ids")
+    if "model" not in saved or "turn_label_names" not in saved:
+        raise ValueError("Expected a dual_channel_asr_train.py checkpoint with turn_label_names")
     weights = saved.pop("model")
     params = AttributeDict(vars(training_parser().parse_args([])))
     for key in ("optimizer", "scheduler", "grad_scaler", "sampler", "model_avg"):
@@ -101,14 +102,10 @@ def load_model(args):
         factors = [int(d) for d in str(params.downsampling_factor).split(",")]
         if any(int(params.chunk_size) % d for d in factors + [2]):
             raise ValueError("Chunk size must be divisible by 2 and all encoder stack factors")
-    lang = args.lang or Path(params.get("lang") or "dataprocessing/bpe_v2")
-    if params.get("bpe_sha256") and hashlib.sha256((lang / "bpe.model").read_bytes()).hexdigest() != params.bpe_sha256:
-        raise ValueError("Tokenizer differs from the checkpoint's bpe.model")
+    lang = args.lang or Path(params.get("lang") or "dataprocessing/bpe")
     sp = Tokenizer.load(lang, args.lang_type or params.get("lang_type") or "bpe")
     if sp.get_piece_size() != params.vocab_size or sp.piece_to_id("<blk>") != params.blank_id:
         raise ValueError("Tokenizer size or blank ID differs from the checkpoint")
-    if any(sp.id_to_piece(i) != symbol for symbol, i in params.turn_token_ids.items()):
-        raise ValueError("Turn vocabulary differs from the checkpoint")
     model = get_model(params)
     model.load_state_dict(weights, strict=True)
     model.to(args.device).eval()
@@ -127,8 +124,16 @@ def wav_batch(args, params):
     rate = params.get("sample_rate", 16000)
     if recording.sampling_rate != rate:
         recording = recording.resample(rate)
-    audio = torch.from_numpy(recording.load_audio())
-    x = session_features(audio, params.use_raw_wav)
+    audio = recording.load_audio()
+    if params.use_raw_wav:
+        x = torch.from_numpy(audio)
+    else:
+        import numpy as np
+
+        extractor = Fbank(FbankConfig(num_mel_bins=80, sampling_rate=rate))
+        if audio.shape[1] < rate // 80:
+            audio = np.pad(audio, ((0, 0), (0, rate // 80 - audio.shape[1])))
+        x = torch.stack([torch.as_tensor(extractor.extract(lane, rate)) for lane in audio])
     return {"inputs": x.unsqueeze(0), "input_lens": torch.tensor([x.size(1)]),
             "ids": [args.wav.stem]}
 
@@ -137,16 +142,27 @@ def batches(args, params):
     if args.wav:
         yield wav_batch(args, params)
         return
-    dataset = FloorSessions(args.session_dir or Path(params.session_dir), args.split,
-                            params.use_raw_wav, augment=False)
-    loader = DataLoader(dataset, batch_size=1, num_workers=args.num_workers,
-                        collate_fn=dataset.collate)
-    yield from islice(loader, args.limit)
+    root = args.smoothconv_fbank_dir or Path(params.get("smoothconv_fbank_dir")
+                                             or "dataprocessing/smoothconv_cuts/fbank")
+    targets, partners = load_smoothconv_dyads(root, args.split)
+    if args.limit:
+        targets = targets.subset(first=min(args.limit, len(targets)))
+    dataset = SmoothConvDyadicDataset(
+        partners, [], True, use_raw_wav=params.use_raw_wav, sample_rate=params.sample_rate,
+    )
+    sampler = SimpleCutSampler(targets, max_duration=args.max_duration, shuffle=False)
+    for batch in DataLoader(dataset, sampler=sampler, batch_size=None, num_workers=args.num_workers):
+        batch["ids"] = [cut.id for cut in batch["supervisions"]["cut"]]
+        yield batch
 
 
-def recognize(model, sp, params, args, states, lengths):
-    encoded = states.flatten(0, 1)
-    lengths = lengths.repeat_interleave(2)
+def recognize(model, sp, params, args, out):
+    """Decode both lanes from :meth:`forward_dialogue` outputs.
+
+    Turn and boundary are read at each lane's last frame.
+    """
+    encoded = out["encoder_out"].flatten(0, 1)
+    lengths = out["lengths"].repeat_interleave(2)
     if args.decoding_method == "ctc":
         paths = model.ctc_output(encoded).argmax(-1)
         tokens = [[t for t in row[:n].unique_consecutive().tolist() if t != params.blank_id]
@@ -155,28 +171,43 @@ def recognize(model, sp, params, args, states, lengths):
         tokens = modified_beam_search(model, encoded, lengths, beam=args.beam)
     else:
         tokens = greedy_search_batch(model, encoded, lengths)
-    return format_tracks(sp, params, tokens)
-
-
-def format_tracks(sp, params, tokens):
-    markers = {i: symbol[1:-1] for symbol, i in params.turn_token_ids.items()}
-    texts = sp.decode([[i for i in row if i not in markers] for row in tokens])
-    tracks = [
-        dict(text=text, marked_text=marked,
-             turns=[markers[i] for i in row if i in markers])
-        for text, marked, row in zip(texts, sp.decode(tokens), tokens)
-    ]
-    return [{"tracks": {"A": a, "B": b}} for a, b in zip(tracks[::2], tracks[1::2])]
+    texts = sp.decode(tokens)
+    last = out["lengths"] - 1
+    rows = torch.arange(last.numel(), device=last.device)
+    turn = out["turn_logits"][rows, :, last].float().softmax(-1).tolist()  # (B, 2, S)
+    boundary = out["boundary_logits"][rows, :, last].float().sigmoid().tolist()  # (B, 2)
+    results = []
+    for b in range(last.numel()):
+        lanes = []
+        for c in range(2):
+            prob = turn[b][c]
+            lanes.append(dict(
+                text=texts[2 * b + c],
+                turn=params.turn_label_names[max(range(len(prob)), key=prob.__getitem__)],
+                turn_probabilities=dict(zip(params.turn_label_names, prob)),
+                boundary_probability=boundary[b][c],
+            ))
+        results.append(dict(lanes=lanes))
+    return results
 
 
 def decode_batch(model, sp, params, args, batch):
-    outputs = model.encode_dual(batch["inputs"].to(args.device), batch["input_lens"].to(args.device))
-    results = recognize(model, sp, params, args, outputs["encoder_out"], outputs["lengths"])
-    for i, result in enumerate(results):
+    out = model.encode_for_inference(batch["inputs"].to(args.device),
+                                     batch["input_lens"].to(args.device))
+    for i, result in enumerate(recognize(model, sp, params, args, out)):
         yield i, dict(result, final=True)
 
 
+def cer_units(text):
+    """Convert text into CER units; ignore whitespace for character counting."""
+    if not isinstance(text, str):
+        return list(text)
+    return list(text.replace(" ", "").replace("\u3000", ""))
+
+
 def edit_distance(reference, hypothesis):
+    reference = cer_units(reference)
+    hypothesis = cer_units(hypothesis)
     row = list(range(len(hypothesis) + 1))
     for i, token in enumerate(reference, 1):
         prev, row = row, [i]
@@ -185,10 +216,55 @@ def edit_distance(reference, hypothesis):
     return row[-1]
 
 
+def edit_error_counts(reference, hypothesis):
+    """Return (character_errors, insertions, deletions, substitutions)."""
+    reference = cer_units(reference)
+    hypothesis = cer_units(hypothesis)
+    n, m = len(reference), len(hypothesis)
+    dp = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n + 1):
+        dp[i][0] = i
+    for j in range(m + 1):
+        dp[0][j] = j
+    for i, token in enumerate(reference, 1):
+        for j, other in enumerate(hypothesis, 1):
+            dp[i][j] = min(
+                dp[i - 1][j] + 1,
+                dp[i][j - 1] + 1,
+                dp[i - 1][j - 1] + (token != other),
+            )
+
+    insertions = deletions = substitutions = 0
+    i, j = n, m
+    while i or j:
+        if i and j:
+            if reference[i - 1] == hypothesis[j - 1] and dp[i][j] == dp[i - 1][j - 1]:
+                i -= 1
+                j -= 1
+                continue
+            if dp[i][j] == dp[i - 1][j - 1] + 1:
+                substitutions += 1
+                i -= 1
+                j -= 1
+                continue
+        if i and dp[i][j] == dp[i - 1][j] + 1:
+            deletions += 1
+            i -= 1
+            continue
+        if j and dp[i][j] == dp[i][j - 1] + 1:
+            insertions += 1
+            j -= 1
+            continue
+        break
+
+    character_errors = insertions + deletions + substitutions
+    return character_errors, insertions, deletions, substitutions
+
+
 @torch.inference_mode()
 def run(args, decoder=decode_batch, mode="offline"):
-    if args.beam < 1 or (args.limit is not None and args.limit < 1):
-        raise ValueError("--beam and --limit must be positive")
+    if args.max_duration <= 0 or args.beam < 1 or (args.limit is not None and args.limit < 1):
+        raise ValueError("--max-duration, --beam and --limit must be positive")
     model, sp, params = load_model(args)
     tag = args.wav.stem if args.wav else args.split
     if not args.wav and args.limit:
@@ -203,29 +279,45 @@ def run(args, decoder=decode_batch, mode="offline"):
     out = args.output_dir or (args.checkpoint_path.parent / mode /
           f"{args.checkpoint_path.stem}-{suffix}-{args.avg}-{args.decoding_method}-{tag}")
     out.mkdir(parents=True, exist_ok=True)
-    total = characters = errors = 0
+    total = correct = turns = reference_chars = character_errors = insertions = deletions = substitutions = 0
+    confusion = {label: dict.fromkeys(params.turn_label_names, 0) for label in params.turn_label_names}
     with (out / "predictions.jsonl").open("w", encoding="utf8") as f:
         for batch in batches(args, params):
             for i, result in decoder(model, sp, params, args, batch):
                 result["id"] = batch["ids"][i]
+                if "target_channel" in batch:
+                    channel = int(batch["target_channel"][i])
+                    result["target_channel"] = channel
+                    result["text"] = result["lanes"][channel]["text"]
+                    result["turn"] = result["lanes"][channel]["turn"]
                 if result["final"]:
                     total += 1
                     if "supervisions" in batch:
-                        for c, channel in enumerate(("A", "B")):
-                            ref = batch["supervisions"]["text"][2 * i + c]
-                            for marker in params.turn_token_ids:
-                                ref = ref.replace(marker, "")
-                            track = result["tracks"][channel]
-                            track["reference"] = ref
-                            ref = "".join(ref.split())
-                            characters += len(ref)
-                            errors += edit_distance(ref, "".join(track["text"].split()))
+                        if batch["asr_valid"][i]:
+                            ref = batch["supervisions"]["text"][i]
+                            result["reference"] = ref
+                            reference_chars += len(cer_units(ref))
+                            errors, I, D, S = edit_error_counts(ref, result["text"])
+                            character_errors += errors
+                            insertions += I
+                            deletions += D
+                            substitutions += S
+                        label = int(batch["turn_label_id"][i])
+                        if label != -100:
+                            result["reference_turn"] = params.turn_label_names[label]
+                            confusion[result["reference_turn"]][result["turn"]] += 1
+                            turns += 1
+                            correct += int(result["turn"] == result["reference_turn"])
                 line = json.dumps(result, ensure_ascii=False)
                 f.write(line + "\n")
                 if args.wav:
-                    print(json.dumps(result, ensure_ascii=True), flush=True)
-    metrics = dict(sessions=total, reference_characters=characters, character_errors=errors,
-                   cer_percent=100 * errors / characters if characters else None)
+                    print(line, flush=True)
+    metrics = dict(utterances=total, reference_chars=reference_chars,
+                   character_errors=character_errors, cer_percent=100 * character_errors / reference_chars if reference_chars else None,
+                   I=insertions, D=deletions, S=substitutions,
+                   turn_count=turns, turn_correct=correct,
+                   turn_accuracy=correct / turns if turns else None,
+                   turn_confusion=confusion if turns else None)
     (out / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf8")
     logging.info("%s: %s", out, metrics)
     return metrics

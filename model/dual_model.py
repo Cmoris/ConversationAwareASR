@@ -1,148 +1,135 @@
-from typing import NamedTuple, Optional, Tuple
+from typing import Optional, Tuple
 
 import k2
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from .encoder_interface import EncoderInterface
+from lhotse.dataset import SpecAugment
 from .scaling import ScaledLinear
 
-from utils.utils import add_sos, make_pad_mask, torch_autocast
+from utils.utils import add_sos, make_pad_mask, time_warp, torch_autocast
 
 
-def reduce_event(previous, speaker, turn, text):
-    """Reduce one confirmed, ordered event. Group simultaneous ends upstream."""
-    if speaker not in ("A", "B"):
-        raise ValueError("invalid channel")
-    if turn == "backchannel":
-        return previous, "", "feedback"
-    if turn in ("complete", "incomplete", "wait"):
-        return speaker, text, "main"
-    return previous, "", "unresolved"
+VAP_CLASSES = 256  # 4 future bins x 2 channels, channel 0 in the high nibble
 
 
-def vap_targets(vad):
-    """[B,T,2] activity per 40 ms interval -> future codes at interval ends.
+class CrossChannelLayer(nn.Module):
+    """Own-history self-attention, then partner-history cross-attention.
 
-    Frame t observes through interval t, so its target starts at t+1.
-    Missing activity or an incomplete two-second horizon gives -100.
+    Z^A = H^A + Attn(H^A, H^B_{<=t}); the B direction uses the same weights.
     """
-    if vad.ndim != 3 or vad.size(-1) != 2:
-        raise ValueError("Expected [B,T,2] VAD")
-    targets = vad.new_full(vad.shape[:2], -100, dtype=torch.long)
-    if vad.size(1) <= 50:
-        return targets
-    future = vad[:, 1:].float().unfold(1, 50, 1)
-    valid = ((future >= 0) & (future <= 1)).all(-1).all(-1)
-    code = torch.zeros_like(targets[:, :-50])
-    for channel in range(2):
-        for start, end in ((0, 5), (5, 15), (15, 30), (30, 50)):
-            active = future[:, :, channel, start:end].mean(-1) > 0.5
-            code = (code << 1) | active.long()
-    targets[:, :-50] = code.masked_fill(~valid, -100)
-    return targets
 
-
-class AttentionHistory(NamedTuple):
-    own: torch.Tensor
-    cross: torch.Tensor
-
-
-class InteractionCache(NamedTuple):
-    local: Tuple[AttentionHistory, ...]
-    long: Optional[AttentionHistory]
-    pending: torch.Tensor  # 0..4 local frames, never exposed as a pooled block
-    latest: torch.Tensor   # most recently completed long-context output
-
-
-def _causal_attention(attn, query, memory, history_frames):
-    """Limit both the visible history and the size of each attention matrix."""
-    past = memory.size(1) - query.size(1)
-    outputs = []
-    # Each tile sees its left context and the current tile, including during
-    # full-session training. Mask future keys within the tile as well.
-    for start in range(0, query.size(1), 128):
-        q = query[:, start:start + 128]
-        offset = past + start
-        left = max(0, offset - history_frames)
-        kv = memory[:, left:offset + q.size(1)]
-        times = torch.arange(q.size(1), device=q.device) + offset
-        age = times[:, None] - torch.arange(left, left + kv.size(1), device=q.device)
-        mask = (age < 0) | (age > history_frames)
-        update, _ = attn(q, kv, kv, attn_mask=mask, need_weights=False)
-        outputs.append(update)
-    return torch.cat(outputs, dim=1)
-
-
-class CausalInteraction(nn.Module):
-    """Self attention on each lane, then symmetric cross attention and FFN."""
-
-    def __init__(self, dim, heads, dropout):
+    def __init__(self, dim: int, num_heads: int, dropout: float):
         super().__init__()
         self.self_norm = nn.LayerNorm(dim)
-        self.self_attn = nn.MultiheadAttention(dim, heads, dropout=dropout, batch_first=True)
-        self.cross_norm = nn.LayerNorm(dim)
-        self.cross_attn = nn.MultiheadAttention(dim, heads, dropout=dropout, batch_first=True)
-        self.dropout = nn.Dropout(dropout)
-        self.ffn = nn.Sequential(
-            nn.LayerNorm(dim), nn.Linear(dim, 4 * dim), nn.SiLU(),
-            nn.Dropout(dropout), nn.Linear(4 * dim, dim), nn.Dropout(dropout),
+        self.self_attn = nn.MultiheadAttention(dim, num_heads, dropout=dropout, batch_first=True)
+        self.query_norm = nn.LayerNorm(dim)
+        self.partner_norm = nn.LayerNorm(dim)
+        self.cross_attn = nn.MultiheadAttention(dim, num_heads, dropout=dropout, batch_first=True)
+        self.ff_norm = nn.LayerNorm(dim)
+        self.ff = nn.Sequential(
+            nn.Linear(dim, 4 * dim), nn.SiLU(), nn.Dropout(dropout), nn.Linear(4 * dim, dim)
         )
+        self.dropout = nn.Dropout(dropout)
 
-    def forward(self, x, history_frames, cache=None, *, return_cache=True):
-        q = self.self_norm(x)
-        own = q if cache is None else torch.cat((cache.own, q), dim=1)
-        x = x + self.dropout(_causal_attention(self.self_attn, q, own, history_frames))
-
-        # Both directions read post-self-attention features from the same stage.
-        q = self.cross_norm(x)
-        cross = q if cache is None else torch.cat((cache.cross, q), dim=1)
-        other = cross.unflatten(0, (-1, 2)).flip(1).flatten(0, 1)
-        x = x + self.dropout(_causal_attention(self.cross_attn, q, other, history_frames))
-        next_cache = None
-        if return_cache:
-            next_cache = AttentionHistory(
-                own[:, -history_frames:].detach().clone(),
-                cross[:, -history_frames:].detach().clone(),
-            )
-        return x + self.ffn(x), next_cache
+    def forward(self, own, partner, mask):
+        q = self.self_norm(own)
+        own = own + self.dropout(self.self_attn(q, q, q, attn_mask=mask, need_weights=False)[0])
+        kv = self.partner_norm(partner)
+        own = own + self.dropout(self.cross_attn(
+            self.query_norm(own), kv, kv, attn_mask=mask, need_weights=False)[0])
+        return own + self.dropout(self.ff(self.ff_norm(own)))
 
 
-class LongContext(nn.Module):
-    """Pool complete 200 ms blocks and hold the last result on the 25 Hz grid."""
+class CrossChannelInteraction(nn.Module):
+    """Causal two-lane interaction, (B, 2, U, C) -> (B, 2, U, C).
 
-    block_size = 5
+    Both directions are computed in parallel from the previous layer, so
+    swapping the physical channels swaps the outputs. Frame t only reads
+    frames in [t - left_context, t] of both lanes; padded frames are never
+    visible to valid frames.
+    """
 
-    def __init__(self, dim, heads, dropout, history_steps):
+    def __init__(self, dim: int, num_layers: int = 4, num_heads: int = 4,
+                 left_context: int = 750, dropout: float = 0.1):
         super().__init__()
-        self.history_steps = history_steps
-        self.interaction = CausalInteraction(dim, heads, dropout)
-        self.gate = nn.Linear(2 * dim, dim)
+        self.layers = nn.ModuleList(
+            CrossChannelLayer(dim, num_heads, dropout) for _ in range(num_layers)
+        )
+        self.left_context = left_context
 
-    def forward(self, local, cache, *, return_cache):
-        pending = local[:, :0] if cache is None else cache.pending
-        latest = torch.zeros_like(local[:, :1]) if cache is None else cache.latest
-        history = None if cache is None else cache.long
-        frames = torch.cat((pending, local), dim=1)
-        complete = frames.size(1) // self.block_size * self.block_size
-        if complete:
-            blocks = frames[:, :complete].unflatten(1, (-1, self.block_size)).mean(dim=2)
-            updates, history = self.interaction(
-                blocks, self.history_steps, history, return_cache=return_cache
-            )
-            # Index 0 selects the previous result. Block 1 becomes visible
-            # at the fifth input frame, block 2 at the tenth, and so on.
-            counts = (torch.arange(local.size(1), device=local.device)
-                      + pending.size(1) + 1) // self.block_size
-            context = torch.cat((latest, updates), dim=1).index_select(1, counts)
-            latest = updates[:, -1:]
-        else:
-            context = latest.expand_as(local)
-        gate = torch.sigmoid(self.gate(torch.cat((local, context), dim=-1)))
-        fused = local + gate * context
-        if not return_cache:
-            return fused, None
-        return fused, (history, frames[:, complete:].detach().clone(), latest.detach().clone())
+    def forward(self, lanes: torch.Tensor) -> torch.Tensor:
+        if not self.layers:
+            return lanes
+        batch, _, frames, _ = lanes.shape
+        t = torch.arange(frames, device=lanes.device)
+        mask = t[None, :] > t[:, None]  # True = not allowed
+        if self.left_context > 0:
+            mask |= t[None, :] < t[:, None] - self.left_context
+        own = lanes.flatten(0, 1)  # lanes ordered b0c0, b0c1, ...
+        for layer in self.layers:
+            partner = own.unflatten(0, (batch, 2)).flip(1).flatten(0, 1)
+            own = layer(own, partner, mask)
+        return own.unflatten(0, (batch, 2))
+
+
+class LongContextBranch(nn.Module):
+    """Low-rate (25 Hz / pool = 5 Hz) history of both lanes, (B, 2, U, C) -> (B, 2, U, C).
+
+    Every `pool` frames of each lane are averaged into one block. Frame t
+    reads only complete blocks, i.e. block j with pool*j + pool - 1 <= t,
+    and at most `history_blocks` of them, so a block result is never
+    written back to frames before its last frame. Each lane reads its own
+    and the partner's blocks, distinguished by learned role embeddings;
+    the weights are shared, so swapping the channels swaps the outputs.
+    Frames before the first complete block get a zero update.
+    """
+
+    def __init__(self, dim: int, num_heads: int = 4, pool: int = 5,
+                 history_blocks: int = 150, dropout: float = 0.1):
+        super().__init__()
+        self.pool = pool
+        self.history_blocks = history_blocks
+        self.block_proj = nn.Sequential(nn.Linear(dim, dim), nn.LayerNorm(dim))
+        self.role = nn.Parameter(torch.zeros(2, dim))  # own, partner
+        nn.init.normal_(self.role, std=0.02)
+        self.query_norm = nn.LayerNorm(dim)
+        self.attn = nn.MultiheadAttention(dim, num_heads, dropout=dropout, batch_first=True)
+        self.ff_norm = nn.LayerNorm(dim)
+        self.ff = nn.Sequential(
+            nn.Linear(dim, 4 * dim), nn.SiLU(), nn.Dropout(dropout), nn.Linear(4 * dim, dim)
+        )
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, lanes: torch.Tensor) -> torch.Tensor:
+        batch, _, frames, dim = lanes.shape
+        num_blocks = frames // self.pool
+        if num_blocks == 0:
+            return lanes
+        blocks = lanes[:, :, :num_blocks * self.pool].unflatten(2, (num_blocks, self.pool))
+        blocks = self.block_proj(blocks.mean(dim=3))  # (B, 2, N, C)
+        own = blocks + self.role[0]
+        partner = blocks.flip(1) + self.role[1]
+        keys = torch.cat([own, partner], dim=2).flatten(0, 1)  # (2B, 2N, C)
+
+        t = torch.arange(frames, device=lanes.device)[:, None]
+        j = torch.arange(num_blocks, device=lanes.device)[None, :]
+        done = (t + 1) // self.pool  # complete blocks visible at frame t
+        allowed = j < done
+        if self.history_blocks > 0:
+            allowed &= j >= done - self.history_blocks
+        has_key = allowed.any(dim=1)  # (U,)
+        # Rows without a complete block see block 0; their output is zeroed.
+        allowed[:, 0] |= ~has_key
+        mask = ~allowed.repeat(1, 2)  # same rule for own and partner blocks
+
+        query = lanes.flatten(0, 1)
+        out = self.attn(self.query_norm(query), keys, keys, attn_mask=mask, need_weights=False)[0]
+        out = out * has_key[None, :, None].to(out.dtype)
+        query = query + self.dropout(out)
+        update = self.dropout(self.ff(self.ff_norm(query))) * has_key[None, :, None].to(out.dtype)
+        return (query + update).unflatten(0, (batch, 2))
 
 
 class DualAsrModelFbank(nn.Module):
@@ -159,13 +146,34 @@ class DualAsrModelFbank(nn.Module):
         use_transducer: bool = True,
         use_ctc: bool = False,
         use_attention_decoder: bool = False,
-        interaction_heads: int = 4,
-        interaction_dropout: float = 0.1,
+        num_turn_states: int = 4,
+        dropout: float = 0.1,
         interaction_layers: int = 4,
-        history_frames: int = 100,
-        long_history_steps: int = 150,
+        interaction_heads: int = 4,
+        interaction_left_context: int = 200,
+        long_context_pool: int = 5,
+        long_context_blocks: int = 150,
+        use_local_context: bool = True,
+        use_long_context: bool = True,
     ):
-        """Shared two-lane CTC & Transducer with causal interaction.
+        """Two-lane streaming ASR with causal cross-channel interaction.
+
+        Each physical channel is one lane. The shared encoder runs per lane,
+        the 25 Hz interaction module lets each lane read the recent history
+        of both lanes (interaction_left_context frames), and a 5 Hz branch
+        reads pooled complete blocks of both lanes over a longer history
+        (long_context_blocks; 0 pool disables it). use_local_context /
+        use_long_context switch the two branches off for ablations; with
+        both off the lanes do not see each other. Every head below is
+        shared by both lanes:
+          - ASR (RNN-T and/or CTC): one transcript per lane.
+          - Boundary (B, 2, U): segment end probability per lane.
+          - Turn (B, 2, U, S): turn state, trained only at segment ends.
+          - VAD (B, 2, U): current speech activity per lane.
+          - VAP (B, U, 256): future activity of both lanes.
+        Floor is not predicted; it is reduced from the per-lane events.
+
+        A joint CTC & Transducer ASR model.
 
         - Connectionist temporal classification: labelling unsegmented sequence data with recurrent neural networks (http://imagine.enpc.fr/~obozinsg/teaching/mva_gm/papers/ctc.pdf)
         - Sequence Transduction with Recurrent Neural Networks (https://arxiv.org/pdf/1211.3711.pdf)
@@ -207,12 +215,6 @@ class DualAsrModelFbank(nn.Module):
         assert isinstance(encoder, EncoderInterface), type(encoder)
 
         self.encoder_embed = encoder_embed
-        # Zipformer ConvNeXt sees three additional 50 Hz frames to the right.
-        # Shift its input into the past and discard those extra outputs.
-        convnext = getattr(encoder_embed, "convnext", None)
-        self.frontend_lookahead = (
-            convnext.depthwise_conv.padding[0] if convnext is not None else 0
-        )
         self.encoder = encoder
 
         self.use_transducer = use_transducer
@@ -250,112 +252,42 @@ class DualAsrModelFbank(nn.Module):
         else:
             assert attention_decoder is None
 
-        if min(interaction_layers, history_frames, long_history_steps) < 1:
-            raise ValueError("Interaction depth and history sizes must be positive")
-        self.history_frames = history_frames
-        self.interaction = nn.ModuleList(
-            CausalInteraction(encoder_dim, interaction_heads, interaction_dropout)
-            for _ in range(interaction_layers)
+        self.interaction = CrossChannelInteraction(
+            encoder_dim, interaction_layers if use_local_context else 0,
+            interaction_heads, interaction_left_context, dropout,
         )
-        self.long_context = LongContext(
-            encoder_dim, interaction_heads, interaction_dropout, long_history_steps
+        self.long_context = (
+            LongContextBranch(encoder_dim, interaction_heads, long_context_pool,
+                              long_context_blocks, dropout)
+            if use_long_context and long_context_pool > 0 else None
         )
-        self.frame_head = nn.Linear(encoder_dim, 2)  # boundary, VAD
-        self.vap_head = nn.Sequential(
-            nn.Linear(2 * encoder_dim, encoder_dim), nn.SiLU(),
-            nn.Linear(encoder_dim, 256),
-        )
+        self.interaction_norm = nn.LayerNorm(encoder_dim)
 
-    def _prepare_lanes(self, x, x_lens):
-        if x.ndim != 4 or x.size(1) != 2 or x_lens.shape != (x.size(0),):
-            raise ValueError("Expected [B,2,T,F] and [B] lengths")
-        if (x_lens <= 0).any() or (x_lens > x.size(2)).any():
-            raise ValueError("Invalid Fbank lengths")
+        def head(in_dim, out_dim):
+            return nn.Sequential(
+                nn.Linear(in_dim, encoder_dim), nn.SiLU(), nn.Dropout(dropout),
+                nn.Linear(encoder_dim, out_dim),
+            )
+
+        self.boundary_head = head(encoder_dim, 1)
+        self.turn_head = head(encoder_dim, num_turn_states)
+        self.vad_head = head(encoder_dim, 1)
+        # VAP reads both lanes in physical order; swap the label nibbles
+        # together with the channels.
+        self.vap_head = head(2 * encoder_dim, VAP_CLASSES)
+
+    def _prepare_encoder_input(self, x, x_lens):
+        """(B, 2, T, F) channel pairs -> (2B, T, F) lanes ordered b0c0, b0c1, ..."""
+        if x.ndim != 4 or x.size(1) != 2:
+            raise ValueError(f"Expected two-channel Fbanks (B, 2, T, F), got {x.shape}")
         x = x.flatten(0, 1)
-        lengths = x_lens.to(x.device).repeat_interleave(2)
-        x = x[:, :lengths.max()]
-        padding = torch.arange(x.size(1), device=x.device) >= lengths[:, None]
-        x = x.masked_fill(padding.unsqueeze(-1), -23.02585)
-        left = 7 + 2 * self.frontend_lookahead
-        return F.pad(x, (0, 0, left, 0), value=-23.02585), lengths + left
-
-    def interact(self, states, lengths, cache=None, *, return_cache=True):
-        """Process [B,2,T,D] encoder frames. Pass returned cache per live session.
-
-        Incremental batches must be synchronized, with padding only at EOF.
-        The acoustic encoder and decoder manage their own per-lane caches.
-        """
-        if states.ndim != 4 or states.size(1) != 2:
-            raise ValueError("Expected [B,2,T,D] encoder states")
-        x = states.flatten(0, 1)
-        if cache is not None and len(cache.local) != len(self.interaction):
-            raise ValueError("Expected one local cache per interaction layer")
-        local_cache = []
-        for i, layer in enumerate(self.interaction):
-            history = None if cache is None else cache.local[i]
-            x, updated = layer(x, self.history_frames, history, return_cache=return_cache)
-            if return_cache:
-                local_cache.append(updated)
-        x, long_cache = self.long_context(x, cache, return_cache=return_cache)
-        next_cache = InteractionCache(tuple(local_cache), *long_cache) if return_cache else None
-        t = torch.arange(x.size(1), device=x.device)
-        # Causality already excludes all right padding for valid queries.
-        x = x.unflatten(0, (-1, 2))
-        valid = t < lengths.to(x.device)[:, None]
-        x = x.masked_fill(~valid[:, None, :, None], 0)
-        boundary, vad = self.frame_head(x.transpose(1, 2)).unbind(-1)
-        # Score both orders with the same parameters. Swapping lanes swaps
-        # the high and low nibbles of the joint activity class.
-        ordered = torch.cat((x, x.flip(1)), dim=-1)
-        ab, ba = self.vap_head(ordered).unbind(1)
-        vap = (ab + ba.unflatten(-1, (16, 16)).transpose(-1, -2).flatten(-2)) * 0.5
-        return {
-            "encoder_out": x, "lengths": lengths, "valid": valid,
-            "boundary_logits": boundary, "vad_logits": vad, "vap_logits": vap,
-        }, next_cache
-
-    def encode_dual(self, x, x_lens, encoder_aux_loss_scale=0.0):
-        """V2 full input. Outputs are channel-first for ASR and time-first for tasks."""
-        features, lengths = self._prepare_lanes(x, x_lens)
-        states, lengths = self.forward_encoder(features, lengths, encoder_aux_loss_scale)
-        outputs, _ = self.interact(
-            states.unflatten(0, (-1, 2)), lengths[::2], return_cache=False
-        )
-        return outputs
-
-    @staticmethod
-    def auxiliary_losses(outputs, boundary, vad, vap, boundary_pos_weight):
-        """Encoder-grid labels. Negative entries are unknown. VAP may use extra context."""
-        valid = outputs["valid"]
-
-        def binary(logits, labels, weight):
-            if labels is None:
-                return logits.new_zeros(())
-            labels = labels.to(logits.device)
-            if labels.shape != logits.shape:
-                raise ValueError("Expected [B,T,2] labels on the encoder grid")
-            keep = valid.unsqueeze(-1) & (labels >= 0)
-            return F.binary_cross_entropy_with_logits(
-                logits[keep].float(), labels[keep].float(),
-                pos_weight=logits.new_tensor(weight).float(), reduction="sum",
-            ) / keep.sum().clamp_min(1)
-
-        boundary_loss = binary(outputs["boundary_logits"], boundary, boundary_pos_weight)
-        vad_loss = binary(outputs["vad_logits"], vad, 1.0)
-        logits = outputs["vap_logits"]
-        if vap is None and vad is not None:
-            activity = vad.to(logits.device, dtype=torch.float32)
-            vap = vap_targets(activity.masked_fill(~valid.unsqueeze(-1), -100))
-        vap_loss = logits.new_zeros(())
-        if vap is not None:
-            if vap.shape != valid.shape:
-                raise ValueError("Expected [B,T] VAP codes")
-            vap = vap.to(logits.device, dtype=torch.long)
-            keep = valid & (vap >= 0)
-            vap_loss = F.cross_entropy(
-                logits[keep].float(), vap[keep], reduction="sum"
-            ) / keep.sum().clamp_min(1)
-        return boundary_loss, vad_loss, vap_loss
+        x_lens = x_lens.repeat_interleave(2)
+        # Conv2dSubsampling needs nine frames to produce one encoder frame.
+        # Preserve short turn examples by extending both lanes with silence.
+        min_frames = 9
+        if x.size(1) < min_frames:
+            x = F.pad(x, (0, 0, 0, min_frames - x.size(1)), value=-23.02585)
+        return x, x_lens.clamp_min(min_frames)
 
     def forward_encoder(
         self, x: torch.Tensor, x_lens: torch.Tensor, encoder_aux_loss_scale: float = 0.0
@@ -378,9 +310,6 @@ class DualAsrModelFbank(nn.Module):
         x, x_lens = self.encoder_embed(x, x_lens)
         # logging.info(f"Memory allocated after encoder_embed: {torch.cuda.memory_allocated() // 1000000}M")
 
-        if self.frontend_lookahead:
-            x = x[:, :-self.frontend_lookahead]
-            x_lens = x_lens - self.frontend_lookahead
         src_key_padding_mask = make_pad_mask(x_lens)
         x = x.permute(1, 0, 2)  # (N, T, C) -> (T, N, C)
 
@@ -420,6 +349,49 @@ class DualAsrModelFbank(nn.Module):
             reduction="sum",
         )
         return ctc_loss
+
+    def forward_cr_ctc(
+        self,
+        encoder_out: torch.Tensor,
+        encoder_out_lens: torch.Tensor,
+        targets: torch.Tensor,
+        target_lengths: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Compute CTC loss with consistency regularization loss.
+        Args:
+          encoder_out:
+            Encoder output, of shape (2 * N, T, C).
+          encoder_out_lens:
+            Encoder output lengths, of shape (2 * N,).
+          targets:
+            Target Tensor of shape (2 * sum(target_lengths)). The targets are assumed
+            to be un-padded and concatenated within 1 dimension.
+        """
+        # Compute CTC loss
+        ctc_output = self.ctc_output(encoder_out)  # (2 * N, T, C)
+        ctc_loss = torch.nn.functional.ctc_loss(
+            log_probs=ctc_output.permute(1, 0, 2),  # (T, 2 * N, C)
+            targets=targets.cpu(),
+            input_lengths=encoder_out_lens.cpu(),
+            target_lengths=target_lengths.cpu(),
+            reduction="sum",
+        )
+
+        # Compute consistency regularization loss
+        batch_size = ctc_output.shape[0]
+        assert batch_size % 2 == 0, batch_size
+        # exchange: [x1, x2] -> [x2, x1]
+        exchanged_targets = torch.roll(ctc_output.detach(), batch_size // 2, dims=0)
+        cr_loss = nn.functional.kl_div(
+            input=ctc_output,
+            target=exchanged_targets,
+            reduction="none",
+            log_target=True,
+        )  # (2 * N, T, C)
+        length_mask = make_pad_mask(encoder_out_lens).unsqueeze(-1)
+        cr_loss = cr_loss.masked_fill(length_mask, 0.0).sum()
+
+        return ctc_loss, cr_loss
 
     def forward_transducer(
         self,
@@ -494,14 +466,6 @@ class DualAsrModelFbank(nn.Module):
                 return_grad=True,
             )
 
-        if y_padded.size(1) == 0:
-            # k2 pruning needs two symbol positions. Silence has a single
-            # possible alignment, with one blank at each valid frame.
-            logits = self.joiner(encoder_out.unsqueeze(2), decoder_out.unsqueeze(1))
-            blank = logits.squeeze(2).float().log_softmax(-1)[..., blank_id]
-            valid = torch.arange(blank.size(1), device=blank.device) < encoder_out_lens[:, None]
-            return simple_loss, -blank[valid].sum()
-
         # ranges : [B, T, prune_range]
         ranges = k2.get_rnnt_prune_ranges(
             px_grad=px_grad,
@@ -536,12 +500,45 @@ class DualAsrModelFbank(nn.Module):
 
         return simple_loss, pruned_loss
 
-    def encode_for_inference(self, x, x_lens):
-        """Return both lanes, frame logits and optional CTC log probabilities."""
-        outputs = self.encode_dual(x, x_lens)
-        if self.use_ctc:
-            outputs["ctc_log_probs"] = self.ctc_output(outputs["encoder_out"])
-        return outputs
+    def forward_dialogue(self, lanes: torch.Tensor, lengths: torch.Tensor) -> dict:
+        """Apply the causal interaction and all per-lane heads.
+
+        Args:
+          lanes: (B, 2, U, C) encoder outputs in physical channel order.
+          lengths: (B,) valid frames, shared by both lanes.
+        Returns a dict with
+          encoder_out (B, 2, U, C) for the shared ASR heads, lengths (B,),
+          boundary_logits (B, 2, U), turn_logits (B, 2, U, S),
+          vad_logits (B, 2, U), vap_logits (B, U, 256).
+        """
+        padding = make_pad_mask(lengths, lanes.size(2)).to(lanes.device)
+        z = self.interaction(lanes)
+        if self.long_context is not None:
+            z = self.long_context(z)
+        z = self.interaction_norm(z)
+        z = z.masked_fill(padding[:, None, :, None], 0.0)
+        return {
+            "encoder_out": z,
+            "lengths": lengths,
+            "boundary_logits": self.boundary_head(z).squeeze(-1),
+            "turn_logits": self.turn_head(z),
+            "vad_logits": self.vad_head(z).squeeze(-1),
+            "vap_logits": self.vap_head(torch.cat([z[:, 0], z[:, 1]], dim=-1)),
+        }
+
+    def encode_for_inference(self, x, x_lens) -> dict:
+        """(B, 2, T, F) inputs -> outputs of :meth:`forward_dialogue`."""
+        x, x_lens = self._prepare_encoder_input(x, x_lens)
+        encoder_out, encoder_out_lens = self.forward_encoder(x, x_lens)
+        return self.forward_dialogue(encoder_out.unflatten(0, (-1, 2)), encoder_out_lens[::2])
+
+    @staticmethod
+    def _fit_frames(labels: torch.Tensor, frames: int) -> torch.Tensor:
+        """Crop or pad (with -100) frame labels to the encoder length."""
+        if labels.size(-1) >= frames:
+            return labels[..., :frames]
+        pad = labels.new_full(labels.shape[:-1] + (frames - labels.size(-1),), -100)
+        return torch.cat([labels, pad], dim=-1)
 
     def forward(
         self,
@@ -551,60 +548,134 @@ class DualAsrModelFbank(nn.Module):
         prune_range: int = 5,
         am_scale: float = 0.0,
         lm_scale: float = 0.0,
-        return_aux_outputs: bool = False,
+        use_cr_ctc: bool = False,
+        use_spec_aug: bool = False,
+        spec_augment: Optional[SpecAugment] = None,
+        supervision_segments: Optional[torch.Tensor] = None,
+        time_warp_factor: Optional[int] = 80,
         asr_valid: Optional[torch.Tensor] = None,
         encoder_aux_loss_scale: float = 0.0,
-        *,
-        boundary_labels=None,
-        vad_labels=None,
-        vap_labels=None,
-        boundary_pos_weight=1.0,
-        boundary_scale=0.2,
-        vad_scale=0.2,
-        vap_scale=0.3,
-    ):
-        """V2 takes 2B ragged rows A0,B0,A1,B1,... with Turn IDs in the vocabulary.
-
-        Returns simple RNN-T, pruned RNN-T, CTC, attention and auxiliary losses.
-        Set return_aux_outputs for frame logits and individual auxiliary terms.
+        end_mask: Optional[torch.Tensor] = None,
+        end_turn: Optional[torch.Tensor] = None,
+        boundary_labels: Optional[torch.Tensor] = None,
+        turn_labels: Optional[torch.Tensor] = None,
+        vad_labels: Optional[torch.Tensor] = None,
+        vap_labels: Optional[torch.Tensor] = None,
+    ) -> dict:
         """
-        if y.num_axes != 2 or y.dim0 != 2 * x.size(0):
-            raise ValueError("Expected two ASR+Turn target rows per session (A0,B0,...)")
-        outputs = self.encode_dual(x, x_lens, encoder_aux_loss_scale)
-        boundary, vad, vap = self.auxiliary_losses(
-            outputs, boundary_labels, vad_labels, vap_labels, boundary_pos_weight
-        )
-        auxiliary = boundary_scale * boundary + vad_scale * vad + vap_scale * vap
-        if asr_valid is not None:
-            asr_valid = asr_valid.reshape(-1)
-            if asr_valid.numel() != y.dim0:
-                raise ValueError("Expected one ASR validity flag per lane")
-        losses, count = self._asr_losses(
-            outputs["encoder_out"].flatten(0, 1), outputs["lengths"].repeat_interleave(2),
-            y, asr_valid, prune_range, am_scale, lm_scale,
-        )
-        losses = tuple(loss * 0.5 for loss in losses) + (auxiliary,)
-        if return_aux_outputs:
-            outputs.update(boundary_loss=boundary, vad_loss=vad, vap_loss=vap,
-                           asr_count=count, encoder_frames=outputs["lengths"].sum())
-            return losses, outputs
-        return losses
+        Args:
+          x: (B, 2, T, F) inputs, x_lens: (B,).
+          y: ragged transcripts with 2B rows ordered b0c0, b0c1, ...
+          asr_valid: (B, 2) lanes whose transcript is reliable.
+          end_mask: (B, 2) lanes with a segment ending at their last valid
+            frame (utterance cuts). Boundary is 1 there and 0 on the
+            earlier frames of that lane; other lanes are masked.
+          end_turn: (B, 2) turn class of that segment, -100 unknown.
+          boundary_labels, turn_labels, vad_labels: (B, 2, U) and
+          vap_labels: (B, U) frame labels at the encoder frame rate with
+            -100 ignored; they override end_mask/end_turn when given.
+        Returns a dict of losses (ASR and turn summed, boundary/VAD/VAP
+        averaged over valid labels) and counters.
+        """
+        x, x_lens = self._prepare_encoder_input(x, x_lens)
+        assert x.ndim == 3, x.shape
+        assert x_lens.ndim == 1, x_lens.shape
+        assert y.num_axes == 2, y.num_axes
 
-    def _asr_losses(self, encoder_out, encoder_out_lens, y, asr_valid,
-                    prune_range, am_scale, lm_scale):
-        device = encoder_out.device
+        assert x.size(0) == x_lens.size(0) == y.dim0, (x.shape, x_lens.shape, y.dim0)
+
+        device = x.device
+        lane_labels = [asr_valid, end_mask, end_turn, boundary_labels, turn_labels,
+                       vad_labels, vap_labels]
+
+        if use_cr_ctc:
+            assert self.use_ctc
+            if use_spec_aug:
+                assert spec_augment is not None and spec_augment.time_warp_factor < 1
+                # Apply time warping before input duplicating
+                assert supervision_segments is not None
+                x = time_warp(
+                    x,
+                    time_warp_factor=time_warp_factor,
+                    supervision_segments=supervision_segments,
+                )
+                # Independently apply frequency masking and time masking to the two copies
+                x = spec_augment(x.repeat(2, 1, 1))
+            else:
+                x = x.repeat(2, 1, 1)
+            x_lens = x_lens.repeat(2)
+            y = k2.ragged.cat([y, y], axis=0)
+            lane_labels = [None if t is None else torch.cat([t, t]) for t in lane_labels]
+        (asr_valid, end_mask, end_turn, boundary_labels, turn_labels,
+         vad_labels, vap_labels) = [None if t is None else t.to(device) for t in lane_labels]
+
+        encoder_out, encoder_out_lens = self.forward_encoder(x, x_lens, encoder_aux_loss_scale)
+        lengths = encoder_out_lens[::2]
+        out = self.forward_dialogue(encoder_out.unflatten(0, (-1, 2)), lengths)
+        encoder_frames = lengths.sum()
+        batch, frames = lengths.numel(), out["encoder_out"].size(2)
+        valid = ~make_pad_mask(lengths, frames).to(device)
+        valid = valid[:, None, :].expand(-1, 2, -1)  # (B, 2, U)
+
+        if end_mask is not None and boundary_labels is None:
+            end_mask = end_mask.bool()
+            boundary_labels = torch.full((batch, 2, frames), -100.0, device=device)
+            boundary_labels.masked_fill_(end_mask[..., None] & valid, 0.0)
+            b, c = end_mask.nonzero(as_tuple=True)
+            last = lengths[b] - 1
+            boundary_labels[b, c, last] = 1.0
+            if end_turn is not None and turn_labels is None:
+                turn_labels = torch.full((batch, 2, frames), -100, device=device, dtype=torch.long)
+                turn_labels[b, c, last] = end_turn[b, c].long()
+
+        def masked(labels):
+            if labels is None:
+                return None
+            labels = self._fit_frames(labels, frames)
+            if labels.dim() == 3:
+                return labels.masked_fill(~valid, -100)
+            return labels.masked_fill(~valid[:, 0], -100)
+
+        def bce(logits, labels):
+            if labels is None or not (labels != -100).any():
+                return logits.sum() * 0.0
+            keep = labels != -100
+            return F.binary_cross_entropy_with_logits(
+                logits[keep].float(), labels[keep].float(), reduction="mean")
+
+        boundary_labels, turn_labels, vad_labels, vap_labels = map(
+            masked, (boundary_labels, turn_labels, vad_labels, vap_labels))
+        boundary_loss = bce(out["boundary_logits"], boundary_labels)
+        vad_loss = bce(out["vad_logits"], vad_labels)
+        vap_loss = out["vap_logits"].sum() * 0.0
+        if vap_labels is not None and (vap_labels != -100).any():
+            vap_loss = F.cross_entropy(out["vap_logits"].float().flatten(0, 1),
+                                       vap_labels.long().flatten(), ignore_index=-100)
+        turn_loss = out["turn_logits"].sum() * 0.0
+        turn_count = turn_correct = 0
+        if turn_labels is not None:
+            keep = turn_labels != -100
+            turn_count = int(keep.sum())
+            if turn_count:
+                logits = out["turn_logits"][keep].float()
+                targets = turn_labels[keep].long()
+                turn_loss = F.cross_entropy(logits, targets, reduction="sum")
+                turn_correct = int((logits.argmax(-1) == targets).sum())
+
+        encoder_out = out["encoder_out"].flatten(0, 1)
+        encoder_out_lens = lengths.repeat_interleave(2)
         row_splits = y.shape.row_splits(1)
         y_lens = row_splits[1:] - row_splits[:-1]
         asr_count = y.dim0
-        if asr_valid is not None or self.use_ctc:
+        if asr_valid is not None:
+            asr_valid = asr_valid.flatten()
             required_frames = y_lens.to(device)
             if self.use_ctc:
                 padded = y.pad(mode="constant", padding_value=-1).to(device)
                 repeated = (padded[:, 1:] == padded[:, :-1]) & (padded[:, 1:] >= 0)
                 required_frames = required_frames + repeated.sum(dim=1)
-            keep = encoder_out_lens >= required_frames
-            if asr_valid is not None:
-                keep &= asr_valid.to(device, dtype=torch.bool)
+            keep = asr_valid.bool() & (y_lens.to(device) > 0)
+            keep &= encoder_out_lens >= required_frames
             indices = keep.nonzero(as_tuple=True)[0]
             encoder_out = encoder_out.index_select(0, indices)
             encoder_out_lens = encoder_out_lens.index_select(0, indices)
@@ -625,12 +696,35 @@ class DualAsrModelFbank(nn.Module):
                 am_scale=am_scale,
                 lm_scale=lm_scale,
             )
+            if use_cr_ctc:
+                simple_loss = simple_loss * 0.5
+                pruned_loss = pruned_loss * 0.5
         else:
             simple_loss = pruned_loss = zero_asr_loss
 
-        ctc_loss = zero_asr_loss
         if self.use_ctc and asr_count:
-            ctc_loss = self.forward_ctc(encoder_out, encoder_out_lens, y.values, y_lens)
+            # Compute CTC loss
+            targets = y.values
+            if not use_cr_ctc:
+                ctc_loss = self.forward_ctc(
+                    encoder_out=encoder_out,
+                    encoder_out_lens=encoder_out_lens,
+                    targets=targets,
+                    target_lengths=y_lens,
+                )
+                cr_loss = torch.empty(0)
+            else:
+                ctc_loss, cr_loss = self.forward_cr_ctc(
+                    encoder_out=encoder_out,
+                    encoder_out_lens=encoder_out_lens,
+                    targets=targets,
+                    target_lengths=y_lens,
+                )
+                ctc_loss = ctc_loss * 0.5
+                cr_loss = cr_loss * 0.5
+        else:
+            ctc_loss = zero_asr_loss
+            cr_loss = torch.empty(0)
 
         if self.use_attention_decoder and asr_count:
             attention_decoder_loss = self.attention_decoder.calc_att_loss(
@@ -639,14 +733,24 @@ class DualAsrModelFbank(nn.Module):
                 ys=y.to(device),
                 ys_lens=y_lens.to(device),
             )
+            if use_cr_ctc:
+                attention_decoder_loss = attention_decoder_loss * 0.5
         else:
             attention_decoder_loss = torch.empty(0)
 
-        losses = (
-            simple_loss,
-            pruned_loss,
-            ctc_loss,
-            attention_decoder_loss,
-        )
+        return {
+            "simple_loss": simple_loss,
+            "pruned_loss": pruned_loss,
+            "ctc_loss": ctc_loss,
+            "attention_decoder_loss": attention_decoder_loss,
+            "cr_loss": cr_loss,
+            "turn_loss": turn_loss,
+            "boundary_loss": boundary_loss,
+            "vad_loss": vad_loss,
+            "vap_loss": vap_loss,
+            "turn_count": turn_count,
+            "turn_correct": turn_correct,
+            "asr_count": asr_count,
+            "encoder_frames": encoder_frames,
+        }
 
-        return losses, asr_count

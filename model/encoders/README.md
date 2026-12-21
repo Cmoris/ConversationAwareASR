@@ -6,8 +6,9 @@ Import Zipformer components with
 The shared scaling layers and encoder interface remain in `model/`.
 
 From the repository root in the icefall environment, select the encoder with
-`--encoder-type`. The default is Zipformer. Both variants accept the existing
-paired Fbanks in target/partner order and share the same ASR and turn heads.
+`--encoder-type`. The default is Zipformer. Both variants encode each channel
+of the paired Fbanks separately with shared weights and share the same
+speaker selector, ASR and turn heads.
 
 ```powershell
 python dual_channel_asr_train.py --smoothconv-fbank-dir dataprocessing/smoothconv_cuts/fbank --lang dataprocessing/bpe --lang-type bpe --encoder-type zipformer --base-lr 3e-4 --exp-dir exp_smoothconv_dual

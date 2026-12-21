@@ -1,7 +1,6 @@
-"""Prepare SmoothConv cuts or continuous SmoothConv/DuplexConv session manifests.
+"""Prepare SmoothConv cuts and manifests without extracting features.
 
-In session mode each stereo recording retains both tracks and frame targets.
-In legacy modes each annotation produces one cut with one target supervision. Multichannel cuts
+Each annotation produces one cut with one target supervision. Multichannel cuts
 keep all synchronized channels. Empty transcripts are retained for event tasks.
 Every utterance has a fixed-length speech_event_labels vector using the global
 class order in speech_event_labels.json, shared by train/dev/test.
@@ -11,6 +10,7 @@ annotations have turn_label_id=-100 and an all-zero turn_labels vector.
 
 import argparse
 from collections import Counter
+from contextlib import ExitStack
 from dataclasses import replace
 import gzip
 import json
@@ -19,6 +19,7 @@ import math
 from pathlib import Path
 import random
 import re
+import tempfile
 
 from lhotse import CutSet, Recording, RecordingSet, SupervisionSegment, SupervisionSet
 from lhotse.cut import MonoCut, MultiCut
@@ -52,9 +53,68 @@ def split_conversations(group_ids, dev_ratio=0.1, test_ratio=0.1, seed=42):
             for i, g in enumerate(groups)}
 
 
+SUBSTANTIVE_TURNS = {"complete", "incomplete", "wait"}
+
+
+def floor_event_type(turn):
+    """main: enters the main transcript; feedback: backchannel; unresolved: unknown."""
+    if turn in SUBSTANTIVE_TURNS:
+        return "main"
+    if turn == "backchannel":
+        return "feedback"
+    return "unresolved"
+
+
+def assign_floor(supervisions, cuts):
+    """Attach the floor holder after each segment-end event (design v2, section 2).
+
+    Events are processed in end-time order. Substantive turns hand the floor to
+    their channel; backchannel and unknown turns keep the previous holder.
+    Events ending at the same millisecond are reduced once: a single substantive
+    channel wins, two substantive channels yield a conflict with holder None.
+    """
+    order = sorted(range(len(supervisions)),
+                   key=lambda i: (round(supervisions[i].end * 1000), supervisions[i].channel))
+    holder, k = None, 0
+    while k < len(order):
+        end_ms = round(supervisions[order[k]].end * 1000)
+        group = []
+        while k < len(order) and round(supervisions[order[k]].end * 1000) == end_ms:
+            group.append(order[k])
+            k += 1
+        before = holder
+        channels = {supervisions[i].channel for i in group
+                    if supervisions[i].custom["turn"] in SUBSTANTIVE_TURNS}
+        conflict = len(channels) > 1
+        if len(channels) == 1:
+            holder = channels.pop()
+        elif conflict:
+            holder = None
+        for i in group:
+            values = {
+                "floor_holder_before": before,
+                "floor_holder": holder,
+                "floor_event": floor_event_type(supervisions[i].custom["turn"]),
+                "floor_conflict": conflict,
+            }
+            # Cut supervisions share this dict; cut.custom is a separate copy.
+            supervisions[i].custom.update(values)
+            cuts[i].custom.update(values)
+    return supervisions, cuts
+
+
 def prepare_recording(annotation_path, data_dir, cut_mode="multichannel",
-                      sampling_rate=16000, text_mode="plain"):
+                      sampling_rate=16000, text_mode="plain", dataset_format="smoothconv",
+                      wav_index=None):
     """Return recording-relative supervisions and cuts with local supervisions."""
+    if dataset_format == "duplexconv":
+        recording, supervisions, cuts = prepare_duplex_recording(
+            annotation_path, data_dir, sampling_rate=sampling_rate,
+            text_mode=text_mode, wav_index=wav_index)
+        assign_floor(supervisions, cuts)
+        return recording, supervisions, cuts
+    if dataset_format != "smoothconv":
+        raise ValueError(f"Unsupported dataset format: {dataset_format}")
     annotation_path, data_dir = Path(annotation_path), Path(data_dir)
     wav_path = annotation_path.with_suffix(".wav")
     if not wav_path.is_file():
@@ -143,46 +203,204 @@ def prepare_recording(annotation_path, data_dir, cut_mode="multichannel",
             ))
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError(f"{annotation_path}: instance {index}: {error}") from error
+    assign_floor(supervisions, cuts)
+    return recording, supervisions, cuts
+
+
+def _duplex_wav_path(annotation_path, data_dir, wav_index=None):
+    """Resolve one DuplexConv JSON to its same-stem WAV below audios/."""
+    stem = annotation_path.stem
+    try:
+        category = annotation_path.relative_to(data_dir).parts[0]
+    except ValueError:
+        category = None
+    if wav_index is not None:
+        key = (category, stem)
+        if key in wav_index:
+            return wav_index[key]
+        if stem in wav_index:
+            return wav_index[stem]
+    audio_root = annotation_path.parent.parent / "audios"
+    matches = sorted(audio_root.glob(f"**/{stem}.wav"))
+    if len(matches) != 1:
+        raise FileNotFoundError(
+            f"Expected exactly one WAV for {annotation_path}, found {len(matches)}")
+    return matches[0]
+
+
+def prepare_duplex_recording(annotation_path, data_dir, sampling_rate=16000,
+                             text_mode="raw", wav_index=None):
+    """Convert one DuplexConv JSON with two tracks into a 2-channel recording."""
+    annotation_path, data_dir = Path(annotation_path), Path(data_dir)
+    wav_path = _duplex_wav_path(annotation_path, data_dir, wav_index)
+    if not wav_path.is_file():
+        raise FileNotFoundError(f"Missing WAV for {annotation_path}: {wav_path}")
+
+    relative = annotation_path.relative_to(data_dir).with_suffix("").as_posix()
+    parts = annotation_path.relative_to(data_dir).parts
+    category = parts[0] if parts else ""
+    group = f"{category}/{annotation_path.stem}"
+    recording = Recording.from_file(wav_path.resolve(), recording_id=relative)
+    if sampling_rate:
+        recording = recording.resample(sampling_rate)
+
+    with annotation_path.open(encoding="utf-8") as stream:
+        annotation = json.load(stream)
+    if annotation.get("nTrack") != 2:
+        raise ValueError(f"{annotation_path}: expected nTrack=2")
+    lanes = annotation.get("asr")
+    if not isinstance(lanes, list) or len(lanes) != 2:
+        raise ValueError(f"{annotation_path}: expected two ASR tracks")
+    if recording.num_channels != 2:
+        raise ValueError(
+            f"{annotation_path}: WAV has {recording.num_channels} channels, expected 2")
+
+    supervisions, cuts = [], []
+    seen = set()
+    for channel, lane in enumerate(lanes):
+        if not isinstance(lane, list):
+            raise ValueError(f"{annotation_path}: ASR track {channel} must be a list")
+        for index, segment in enumerate(lane):
+            if not isinstance(segment, dict):
+                raise ValueError(f"{annotation_path}: invalid track {channel} segment")
+            try:
+                start_ms = float(segment["startInMs"])
+                end_ms = float(segment["endInMs"])
+                start = start_ms / 1000.0
+                end = end_ms / 1000.0
+                if not (math.isfinite(start) and math.isfinite(end)
+                        and 0 <= start < end <= recording.duration + 0.03):
+                    raise ValueError(f"invalid time bounds: {start}, {end}")
+                start = round(start * recording.sampling_rate) / recording.sampling_rate
+                end = min(round(end * recording.sampling_rate) / recording.sampling_rate,
+                          recording.duration)
+                if end <= start:
+                    raise ValueError("segment is empty after sample alignment")
+
+                labels = segment.get("labels", {})
+                if not isinstance(labels, dict):
+                    raise ValueError("labels must be an object")
+                raw_text = labels.get("txt", "")
+                if not isinstance(raw_text, str):
+                    raise ValueError("txt must be a string")
+                plain_text = re.sub(r"<[^>]*>", "", raw_text).strip()
+
+                state = segment.get("state")
+                turn = None
+                if isinstance(state, str):
+                    match = re.fullmatch(r"<\|([^|]+)\|>", state.strip())
+                    if match:
+                        turn = match.group(1).strip() or None
+
+                paralinguistic = labels.get("paralinguistic")
+                events = []
+                if isinstance(paralinguistic, str) and paralinguistic not in ("", "无"):
+                    events = [paralinguistic]
+
+                annotation_id = f"{channel}:{index}"
+                if annotation_id in seen:
+                    raise ValueError(f"duplicate annotation id: {annotation_id}")
+                seen.add(annotation_id)
+                original_speaker = segment.get("speaker", {})
+                speaker_ids = []
+                if isinstance(original_speaker, dict):
+                    for speaker_segment in original_speaker.get("segments", []):
+                        if isinstance(speaker_segment, dict):
+                            speaker = speaker_segment.get("speaker")
+                            if isinstance(speaker, str) and speaker:
+                                speaker_ids.append(speaker)
+                speaker = speaker_ids[0] if speaker_ids else f"lane_{channel}"
+
+                attributes = {
+                    "speaker": f"duplex_lane_{channel}/{speaker}",
+                    "turn": turn,
+                    "speech event": events,
+                    "duplex_track": channel,
+                }
+                custom = {
+                    "annotation_id": annotation_id,
+                    "conversation_id": group,
+                    "target_channel": channel,
+                    "raw_text": raw_text,
+                    "speech_events": events,
+                    "event_labels_present": bool(events),
+                    "turn": turn,
+                    "turn_label_present": turn is not None,
+                    "asr_valid": bool(plain_text),
+                    "attributes": attributes,
+                }
+                supervision = SupervisionSegment(
+                    id=f"{relative}/{annotation_id}", recording_id=recording.id,
+                    start=start, duration=end - start, channel=channel,
+                    text=plain_text if text_mode == "plain" else raw_text,
+                    language=segment.get("LID", "Chinese") or "Chinese",
+                    speaker=f"{group}/{attributes['speaker']}", custom=custom,
+                )
+                supervisions.append(supervision)
+                channels = sorted(recording.channel_ids)
+                cut_type = MultiCut
+                cuts.append(cut_type(
+                    id=supervision.id, start=start, duration=end - start,
+                    channel=channels, recording=recording,
+                    supervisions=[replace(supervision, start=0.0)], custom=dict(custom),
+                ))
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(
+                    f"{annotation_path}: track {channel} segment {index}: {error}") from error
     return recording, supervisions, cuts
 
 
 def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate=16000,
                     text_mode="plain", dev_ratio=0.1, test_ratio=0.1, seed=42,
-                    overwrite=False, delay_ms=0, duplex_layout=False):
+                    overwrite=False, dataset_format="smoothconv"):
     data_dir, output_dir = Path(data_dir).resolve(), Path(output_dir).resolve()
+    if dataset_format not in ("smoothconv", "duplexconv"):
+        raise ValueError(f"Unsupported dataset format: {dataset_format}")
     if not data_dir.is_dir():
         raise NotADirectoryError(data_dir)
-    if duplex_layout:
-        if cut_mode != "session":
-            raise ValueError("--duplex-layout requires --cut-mode session")
-        domains = [p for p in data_dir.iterdir() if p.is_dir() and (p / "audios").is_dir()]
-        annotations = sorted(path for domain in domains for path in domain.rglob("*.json"))
+    if dataset_format == "duplexconv":
+        candidates = sorted(data_dir.rglob("*/json/*.json"))
+        annotations = []
+        skipped_non_duplex = 0
+        for path in candidates:
+            try:
+                with path.open(encoding="utf-8") as stream:
+                    if json.load(stream).get("nTrack") == 2:
+                        annotations.append(path)
+                    else:
+                        skipped_non_duplex += 1
+            except (json.JSONDecodeError, OSError):
+                skipped_non_duplex += 1
+        if skipped_non_duplex:
+            logging.info("Skipped %d non-duplex or unreadable DuplexConv annotations",
+                         skipped_non_duplex)
     else:
         annotations = sorted(data_dir.rglob("*.json"))
-    if cut_mode == "session":
-        annotations = [p for p in annotations if not re.search(
-            r"(?:^|[^a-z]|smoothconv)bench(?:mark)?(?:[^a-z]|$)",
-            (data_dir.name + "/" + p.relative_to(data_dir).as_posix()).lower())]
-    elif delay_ms:
-        raise ValueError("--delay-ms requires --cut-mode session")
+
     if not annotations:
         raise ValueError(f"No JSON annotations found in {data_dir}")
+
+    wav_index = None
+    if dataset_format == "duplexconv":
+        wav_index = {}
+        for wav in data_dir.rglob("*/audios/**/*.wav"):
+            wav_index.setdefault(wav.stem, wav)
+            try:
+                category = wav.relative_to(data_dir).parts[0]
+            except ValueError:
+                category = None
+            wav_index.setdefault((category, wav.stem), wav)
+
+    if dataset_format == "duplexconv":
+        def conversation_key(path):
+            parts = path.relative_to(data_dir).parts
+            category = parts[0] if parts else ""
+            return f"{category}/{path.stem}"
+    else:
+        conversation_key = lambda path: conversation_id(path.stem)
+
     splits = split_conversations(
-        (conversation_id(p.stem) for p in annotations), dev_ratio, test_ratio, seed)
-    if cut_mode == "session":
-        if __package__:
-            from .floor_sessions import write_sessions
-        else:
-            from floor_sessions import write_sessions
-        recordings = None
-        if duplex_layout:
-            if __package__:
-                from .duplex_layout import index_recordings
-            else:
-                from duplex_layout import index_recordings
-            recordings = index_recordings(data_dir, annotations)
-        return write_sessions(data_dir, output_dir, annotations, splits, conversation_id,
-                              sampling_rate, delay_ms, overwrite, recordings)
+        (conversation_key(p) for p in annotations), dev_ratio, test_ratio, seed)
     filenames = [f"{kind}_{split}.jsonl.gz"
                  for split in ("train", "dev", "test")
                  for kind in ("recordings", "supervisions", "smoothconv_cuts")]
@@ -190,56 +408,97 @@ def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate
     existing = [str(output_dir / name) for name in filenames if (output_dir / name).exists()]
     if existing and not overwrite:
         raise FileExistsError(f"Outputs already exist; use --overwrite: {existing}")
-    buckets = {s: {"recordings": [], "supervisions": [], "cuts": []}
-               for s in ("train", "dev", "test")}
+    split_names = ("train", "dev", "test")
+    stats_acc = {s: Counter() for s in split_names}
     event_counts, channel_counts, turn_counts = Counter(), Counter(), Counter()
-    for index, path in enumerate(annotations, 1):
-        recording, supervisions, cuts = prepare_recording(
-            path, data_dir, cut_mode, sampling_rate, text_mode)
-        bucket = buckets[splits[conversation_id(path.stem)]]
-        bucket["recordings"].append(recording)
-        bucket["supervisions"].extend(supervisions)
-        bucket["cuts"].extend(cuts)
-        channel_counts[recording.num_channels] += 1
-        for supervision in supervisions:
-            event_counts.update(supervision.custom["speech_events"])
-            if supervision.custom["turn_label_present"]:
-                turn_counts[supervision.custom["turn"]] += 1
-        if index % 100 == 0:
-            logging.info("Read %d/%d recordings", index, len(annotations))
-    # Fix a single class order across every split before serializing utterances.
-    # An utterance may have multiple positive classes. Missing annotations are
-    # distinguished from an explicitly empty list by event_labels_present.
-    labels = {label: i for i, label in enumerate(sorted(event_counts))}
-    turn_label_ids = {label: i for i, label in enumerate(sorted(turn_counts))}
-    for bucket in buckets.values():
-        items = bucket["supervisions"] + bucket["cuts"]
-        for item in items:
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    def dump(stream, item):
+        stream.write(json.dumps(item, ensure_ascii=True) + "\n")
+
+    with tempfile.TemporaryDirectory(dir=output_dir) as staging:
+        staging = Path(staging)
+        # Pass 1: write unlabeled manifests per recording to keep memory flat.
+        with ExitStack() as stack:
+            raw = {
+                (s, kind): stack.enter_context(gzip.open(
+                    staging / f"{kind}_{s}.jsonl.gz", "wt", encoding="utf-8"))
+                for s in split_names for kind in ("recordings", "supervisions", "cuts")
+            }
+            for index, path in enumerate(annotations, 1):
+                recording, supervisions, cuts = prepare_recording(
+                    path, data_dir, cut_mode, sampling_rate, text_mode,
+                    dataset_format=dataset_format, wav_index=wav_index)
+                # Validation does not load audio samples.
+                validate_recordings_and_supervisions(
+                    RecordingSet.from_recordings([recording]),
+                    SupervisionSet.from_segments(supervisions))
+                split = splits[conversation_key(path)]
+                dump(raw[split, "recordings"], recording.to_dict())
+                for supervision in supervisions:
+                    dump(raw[split, "supervisions"], supervision.to_dict())
+                for cut in cuts:
+                    dump(raw[split, "cuts"], cut.to_dict())
+                acc = stats_acc[split]
+                acc["recordings"] += 1
+                acc["cuts"] += len(cuts)
+                acc["seconds"] += recording.duration
+                acc["asr_valid_cuts"] += sum(c.custom["asr_valid"] for c in cuts)
+                acc["turn_labeled_cuts"] += sum(c.custom["turn_label_present"] for c in cuts)
+                acc["floor_labeled_cuts"] += sum(c.custom["floor_holder"] is not None for c in cuts)
+                acc["floor_conflict_cuts"] += sum(c.custom["floor_conflict"] for c in cuts)
+                channel_counts[recording.num_channels] += 1
+                for supervision in supervisions:
+                    event_counts.update(supervision.custom["speech_events"])
+                    if supervision.custom["turn_label_present"]:
+                        turn_counts[supervision.custom["turn"]] += 1
+                if index % 100 == 0:
+                    logging.info("Read %d/%d recordings", index, len(annotations))
+
+        # Fix a single class order across every split before serializing utterances.
+        # An utterance may have multiple positive classes. Missing annotations are
+        # distinguished from an explicitly empty list by event_labels_present.
+        labels = {label: i for i, label in enumerate(sorted(event_counts))}
+        turn_label_ids = {label: i for i, label in enumerate(sorted(turn_counts))}
+
+        def add_targets(custom):
             vector = [0] * len(labels)
-            for event in item.custom["speech_events"]:
+            for event in custom["speech_events"]:
                 vector[labels[event]] = 1
-            item.custom["speech_event_labels"] = vector
-            turn_id = turn_label_ids.get(item.custom["turn"], -100)
+            turn_id = turn_label_ids.get(custom["turn"], -100)
             turn_vector = [0] * len(turn_label_ids)
             if turn_id != -100:
                 turn_vector[turn_id] = 1
-            item.custom["turn_label_id"] = turn_id
-            item.custom["turn_labels"] = turn_vector
-        # Cut-relative supervisions also carry the same numeric targets.
-        for cut in bucket["cuts"]:
-            cut.supervisions[0].custom["speech_event_labels"] = list(
-                cut.custom["speech_event_labels"])
-            cut.supervisions[0].custom["turn_label_id"] = cut.custom["turn_label_id"]
-            cut.supervisions[0].custom["turn_labels"] = list(cut.custom["turn_labels"])
-    # Validate every split before writing output; this does not load audio samples.
-    for bucket in buckets.values():
-        if not bucket["recordings"]:
-            continue  # Lhotse's recording-set validator requires a nonempty set.
-        validate_recordings_and_supervisions(
-            RecordingSet.from_recordings(bucket["recordings"]),
-            SupervisionSet.from_segments(bucket["supervisions"]))
-    output_dir.mkdir(parents=True, exist_ok=True)
+            custom["speech_event_labels"] = vector
+            custom["turn_label_id"] = turn_id
+            custom["turn_labels"] = turn_vector
+            # Absolute physical channel of the floor holder; -100 when unknown.
+            holder = custom["floor_holder"]
+            custom["floor_label_id"] = holder if holder is not None else -100
+
+        # Pass 2: stream back, attach numeric targets, and write final manifests.
+        for split in split_names:
+            final = {"recordings": "recordings", "supervisions": "supervisions",
+                     "cuts": "smoothconv_cuts"}
+            Path(staging / f"recordings_{split}.jsonl.gz").replace(
+                output_dir / f"recordings_{split}.jsonl.gz")
+            for kind in ("supervisions", "cuts"):
+                with gzip.open(staging / f"{kind}_{split}.jsonl.gz", "rt",
+                               encoding="utf-8") as src, \
+                        gzip.open(output_dir / f"{final[kind]}_{split}.jsonl.gz", "wt",
+                                  encoding="utf-8") as dst:
+                    for line in src:
+                        item = json.loads(line)
+                        add_targets(item["custom"])
+                        if kind == "cuts":
+                            # Cut-relative supervisions also carry the same targets.
+                            for sup in item["supervisions"]:
+                                add_targets(sup["custom"])
+                        dump(dst, item)
+
     summary = {
+        "dataset_format": dataset_format,
+        "skipped_non_duplex": skipped_non_duplex if dataset_format == "duplexconv" else 0,
         "data_dir": str(data_dir), "cut_mode": cut_mode, "sampling_rate": sampling_rate,
         "text_mode": text_mode, "seed": seed, "dev_ratio": dev_ratio, "test_ratio": test_ratio,
         "recordings_by_channel_count": dict(channel_counts),
@@ -251,24 +510,21 @@ def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate
         "turn_ignore_index": -100,
         "speech_event_counts": dict(sorted(event_counts.items())), "splits": {},
     }
-    for split, bucket in buckets.items():
-        save_manifest(RecordingSet.from_recordings(bucket["recordings"]),
-                      output_dir / f"recordings_{split}.jsonl.gz")
-        save_manifest(SupervisionSet.from_segments(bucket["supervisions"]),
-                      output_dir / f"supervisions_{split}.jsonl.gz")
-        save_manifest(CutSet.from_cuts(bucket["cuts"]),
-                      output_dir / f"smoothconv_cuts_{split}.jsonl.gz")
+    for split in split_names:
+        acc = stats_acc[split]
         stats = {
             "conversations": sum(value == split for value in splits.values()),
-            "recordings": len(bucket["recordings"]), "cuts": len(bucket["cuts"]),
-            "recording_hours": sum(r.duration for r in bucket["recordings"]) / 3600,
-            "asr_valid_cuts": sum(c.custom["asr_valid"] for c in bucket["cuts"]),
-            "turn_labeled_cuts": sum(c.custom["turn_label_present"] for c in bucket["cuts"]),
+            "recordings": acc["recordings"], "cuts": acc["cuts"],
+            "recording_hours": acc["seconds"] / 3600,
+            "asr_valid_cuts": acc["asr_valid_cuts"],
+            "turn_labeled_cuts": acc["turn_labeled_cuts"],
+            "floor_labeled_cuts": acc["floor_labeled_cuts"],
+            "floor_conflict_cuts": acc["floor_conflict_cuts"],
             "conversation_ids": sorted(g for g, value in splits.items() if value == split),
         }
         summary["splits"][split] = stats
         logging.info("%s: %d recordings, %d cuts", split, stats["recordings"], stats["cuts"])
-        if not bucket["cuts"]:
+        if not stats["cuts"]:
             logging.warning("%s is empty; adjust ratios or provide more conversations", split)
     for name, value in (("speech_event_labels.json", labels),
                         ("turn_labels.json", turn_label_ids), ("prepare_summary.json", summary)):
@@ -282,11 +538,9 @@ def get_args():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--data-dir", type=Path, required=True,
-                        help="Root with paired WAV/JSON files")
+                        help="SmoothConv root with paired WAV/JSON files")
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--cut-mode", choices=("multichannel", "target", "session"), default="multichannel")
-    parser.add_argument("--delay-ms", type=int, default=0,
-                        help="Session boundary confirmation delay in milliseconds")
+    parser.add_argument("--cut-mode", choices=("multichannel", "target"), default="multichannel")
     parser.add_argument("--sampling-rate", type=int, default=16000,
                         help="Lazy resampling rate; 0 preserves the original rate")
     parser.add_argument("--text-mode", choices=("plain", "raw"), default="raw",
@@ -295,8 +549,8 @@ def get_args():
     parser.add_argument("--test-ratio", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--overwrite", action="store_true")
-    parser.add_argument("--duplex-layout", action="store_true",
-                        help="Find WAVs in each DuplexConv domain's audios directory and TAR shards")
+    parser.add_argument("--dataset-format", choices=("smoothconv", "duplexconv"),
+                        default="smoothconv", help="Input dataset annotation format")
     args = parser.parse_args()
     if args.sampling_rate < 0:
         parser.error("--sampling-rate must be nonnegative")

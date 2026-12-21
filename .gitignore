@@ -7,3 +7,5 @@ icefall/
 *.whl
 exp*
 nohup.out
+*.log
+duplexconv_cuts

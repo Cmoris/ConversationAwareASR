@@ -9,8 +9,38 @@ import wave
 from lhotse import CutSet, RecordingSet, SupervisionSet
 
 from dataprocessing.preparedata import (
-    conversation_id, prepare_dataset, prepare_recording, split_conversations,
+    assign_floor, conversation_id, prepare_dataset, prepare_recording, split_conversations,
 )
+
+
+class AssignFloorTest(unittest.TestCase):
+    @staticmethod
+    def run_events(events):
+        from types import SimpleNamespace
+        sups = [SimpleNamespace(channel=c, end=e, custom={"turn": t}) for c, e, t in events]
+        cuts = [SimpleNamespace(custom={"turn": t}) for _, _, t in events]
+        assign_floor(sups, cuts)
+        for sup, cut in zip(sups, cuts):
+            self_check = {k: sup.custom[k] for k in ("floor_holder", "floor_event")}
+            assert self_check == {k: cut.custom[k] for k in self_check}
+        return [(s.custom["floor_holder"], s.custom["floor_event"]) for s in sups]
+
+    def test_design_example(self):
+        # Table 1.1 of the v2 design; input deliberately out of order.
+        events = [(0, 4.5, "complete"), (0, 2.0, "incomplete"), (1, 2.4, "backchannel"),
+                  (1, 6.2, "complete"), (0, 6.5, "backchannel"), (1, 8.5, "complete")]
+        self.assertEqual(self.run_events(events), [
+            (0, "main"), (0, "main"), (0, "feedback"), (1, "main"), (1, "feedback"), (1, "main")])
+
+    def test_first_backchannel_unknown_and_ties(self):
+        self.assertEqual(self.run_events([(1, 1.0, "backchannel"), (0, 2.0, None)]),
+                         [(None, "feedback"), (None, "unresolved")])
+        # Same end time: substantive beats backchannel; two substantive -> conflict.
+        self.assertEqual(self.run_events([(0, 1.0, "backchannel"), (1, 1.0, "complete")]),
+                         [(1, "feedback"), (1, "main")])
+        self.assertEqual(self.run_events([(0, 0.5, "complete"), (0, 1.0, "complete"),
+                                          (1, 1.0, "wait"), (1, 1.5, "backchannel")]),
+                         [(0, "main"), (None, "main"), (None, "main"), (None, "feedback")])
 
 
 class PrepareSmoothConvTest(unittest.TestCase):

@@ -24,7 +24,8 @@ def _waveform_projection(params, output_dim):
     from .zipformer import LinearSubsampling
 
     # Waveform convolutions already reduce 16 kHz samples to 50 frames/s.
-    return LinearSubsampling(2 * params.feature_enc_layers[-1][0], output_dim)
+    # Each channel is encoded separately, so the projection sees one lane.
+    return LinearSubsampling(params.feature_enc_layers[-1][0], output_dim)
 
 
 def _build_zipformer(params):

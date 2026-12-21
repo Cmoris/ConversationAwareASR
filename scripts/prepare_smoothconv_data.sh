@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+DATA_DIR=/ctd/Works/m-wu/Datasets/SmoothConv
+CUTS_DIR=dataprocessing/smoothconv_cuts
+LANG_DIR=dataprocessing/bpe
+
+python -m dataprocessing.preparedata \
+  --data-dir "$DATA_DIR" \
+  --output-dir "$CUTS_DIR" \
+  --cut-mode multichannel \
+  --sampling-rate 16000 \
+  --text-mode raw \
+  --dev-ratio 0.1 \
+  --test-ratio 0.1 \
+  --seed 42
+
+python -m dataprocessing.compute_fbank \
+  --manifest-dir "$CUTS_DIR" \
+  --splits train dev test
+
+python -m dataprocessing.bpe_training_text \
+  --fbank-dir "$CUTS_DIR/fbank" \
+  --output "$LANG_DIR/train_text.txt"
+
+python -m dataprocessing.train_bpe_model \
+  --lang-dir "$LANG_DIR" \
+  --transcript "$LANG_DIR/train_text.txt" \
+  --model-type bpe \
+  --vocab-size 5000 \
+  --user-defined-symbol '<pause>'

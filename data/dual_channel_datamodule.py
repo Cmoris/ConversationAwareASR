@@ -1,6 +1,4 @@
 import argparse
-import gzip
-import json
 from collections import defaultdict
 import inspect
 import logging
@@ -10,7 +8,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
-from lhotse import CutSet, Fbank, FbankConfig, Recording, load_manifest_lazy
+from lhotse import CutSet, Fbank, FbankConfig, load_manifest_lazy
 from lhotse.dataset import (
     DynamicBucketingSampler,
     K2SpeechRecognitionDataset,
@@ -20,87 +18,6 @@ from lhotse.dataset import (
 from lhotse.dataset.input_strategies import AudioSamples, OnTheFlyFeatures, PrecomputedFeatures
 from lhotse.dataset.collation import collate_features
 from torch.utils.data import DataLoader
-
-
-def session_features(audio, use_raw_wav):
-    """Convert stereo 16 kHz samples to complete 40 ms intervals."""
-    frames = audio.size(-1) // 640
-    if frames == 0:
-        raise ValueError("Expected at least 40 ms of audio")
-    audio = audio[:, :frames * 640]
-    if use_raw_wav:
-        return audio
-    from torchaudio.compliance.kaldi import fbank
-
-    # End the first 25 ms analysis window at 10 ms.
-    audio = F.pad(audio, (240, 0))
-    return torch.stack([
-        fbank(audio, channel=c, num_mel_bins=80, sample_frequency=16000,
-              snip_edges=True, dither=0., subtract_mean=False) for c in (0, 1)
-    ])
-
-
-class FloorSessions(torch.utils.data.Dataset):
-    """One synchronized session per batch. Keep only fields used by the model."""
-
-    def __init__(self, directory, split, use_raw_wav=False, *, augment=True):
-        self.use_raw_wav = use_raw_wav
-        self.train = augment and split == "train"
-        self.rows = []
-        with gzip.open(directory / f"sessions_{split}.jsonl.gz", "rt", encoding="utf-8") as stream:
-            for line in stream:
-                row = json.loads(line)
-                if row["frame_ms"] != 40:
-                    raise ValueError("Expected a 40 ms frame grid")
-                texts = row["asr_targets"]
-                labels = {"boundary": torch.tensor(row["boundary"], dtype=torch.int8)}
-                labels["vad"] = torch.tensor(row["vad"], dtype=torch.float32)
-                labels["vap"] = torch.tensor(row["vap"], dtype=torch.long)
-                n = len(labels["boundary"])
-                if (len(texts) != 2 or labels["boundary"].shape != (n, 2)
-                        or labels["vad"].shape != (n, 2) or labels["vap"].shape != (n,)):
-                    raise ValueError("Expected dual tracks and aligned boundary, VAD and VAP")
-                self.rows.append((Recording.from_dict(row["recording"]), texts, labels))
-        if not self.rows:
-            raise ValueError(f"Empty {split} session manifest")
-
-    def __len__(self):
-        return len(self.rows)
-
-    def __getitem__(self, index):
-        rec, texts, labels = self.rows[index]
-        if rec.sampling_rate != 16000 or rec.channel_ids != [0, 1]:
-            raise ValueError(f"{rec.id}: expected stereo 16 kHz audio")
-        audio = torch.from_numpy(rec.load_audio())
-        frames = audio.size(-1) // 640
-        # Manifest duration rounds to ms. Never invent a last acoustic frame.
-        if abs(len(labels["boundary"]) - frames) > 1 or not frames:
-            raise ValueError(f"{rec.id}: audio and frame labels disagree")
-        frames = min(frames, len(labels["boundary"]))
-        features = session_features(audio[:, :frames * 640], self.use_raw_wav)
-        length = features.size(1)
-        labels = {k: v[:frames] for k, v in labels.items()}
-        if self.train and torch.rand(()) < .5:
-            features, texts = features.flip(0), texts[::-1]
-            vap = labels.pop("vap")
-            labels = {k: v.flip(1) for k, v in labels.items()}
-            labels["vap"] = torch.where(vap < 0, vap, ((vap & 15) << 4) | (vap >> 4))
-        return dict(ids=rec.id, inputs=features, input_lens=length, supervisions={"text": texts}, **labels)
-
-    @staticmethod
-    def collate(items):
-        # Default collation transposes lists of strings into channel-major tuples.
-        batch = torch.utils.data.default_collate(items)
-        batch["supervisions"]["text"] = [
-            text for item in items for text in item["supervisions"]["text"]
-        ]
-        return batch
-
-    def loader(self, rank, world_size, seed):
-        sampler = torch.utils.data.DistributedSampler(
-            self, num_replicas=world_size, rank=rank, shuffle=self.train, seed=seed)
-        return DataLoader(self, sampler=sampler, batch_size=1, collate_fn=self.collate)
-
 
 def str2bool(value):
     # Keep data loading independent of the ASR decoder dependencies.
@@ -188,13 +105,12 @@ class SmoothConvDyadicDataset:
             "supervisions_ch1": channel_supervisions(1),
             "target_channel": target_channels,
             "partner_channel": 1 - target_channels,
-            "speech_event_labels": torch.tensor(
-                [meta["speech_event_labels"] for meta in metadata], dtype=torch.float32
-            ),
             "event_labels_present": torch.tensor([meta["event_labels_present"] for meta in metadata]),
             "turn_label_id": torch.tensor([meta["turn_label_id"] for meta in metadata]),
             "turn_labels": torch.tensor([meta["turn_labels"] for meta in metadata], dtype=torch.float32),
             "turn_label_present": torch.tensor([meta["turn_label_present"] for meta in metadata]),
+            # Physical channel (0/1) holding the floor after this event; -100 if unknown.
+            "floor_label_id": torch.tensor([meta.get("floor_label_id", -100) for meta in metadata]),
             "asr_valid": torch.tensor([meta["asr_valid"] for meta in metadata]),
         }
 
@@ -211,6 +127,11 @@ def load_smoothconv_dyads(feature_dir: Path, split: str) -> Tuple[CutSet, CutSet
                 continue
             if cut.channel != channel or cut.id in lane:
                 raise ValueError(f"Invalid or duplicate channel {channel} cut: {cut.id}")
+            # Training does not use these vectors. With thousands of event
+            # classes, keeping them for every cut exhausts host memory.
+            cut.custom.pop("speech_event_labels", None)
+            for supervision in cut.supervisions:
+                supervision.custom.pop("speech_event_labels", None)
             lane[cut.id] = cut
             for supervision in cut.supervisions:
                 speaker = supervision.custom["attributes"].get("speaker")
@@ -320,7 +241,6 @@ class DualChannelK2SpeechRecognitionDataset:
         batch = dict(batch_ch0)
         batch["inputs_ch0"] = x0
         batch["inputs_ch1"] = x1
-        breakpoint()
         batch["input_lens_ch0"] = batch_ch0["supervisions"].get("num_frames", batch_ch0["supervisions"].get("num_samples", None))
         batch["input_lens_ch1"] = batch_ch1["supervisions"].get("num_frames", batch_ch1["supervisions"].get("num_samples", None))
         batch["supervisions_ch0"] = batch_ch0["supervisions"]

@@ -1,27 +1,63 @@
-"""Export the ASR text for BPE from the two-speaker SmoothConv train split."""
+"""Export the ASR text for BPE from the two-speaker train splits of one or more datasets."""
 
 import argparse
+from collections import defaultdict
+import gzip
+import json
 from pathlib import Path
 
-from data.dual_channel_datamodule import load_smoothconv_dyads
+
+def iter_cuts(fbank_dir, channel):
+    # Parse raw JSON lines; building Lhotse objects for every cut is too CPU-heavy.
+    path = fbank_dir / "train" / f"channel_{channel}.jsonl.gz"
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        for line in f:
+            cut = json.loads(line)
+            if len(cut["recording"]["channel_ids"]) == 2:
+                yield cut
+
+
+def dyad_recordings(fbank_dir):
+    """Same rule as load_smoothconv_dyads: one distinct labelled speaker per channel."""
+    speakers = defaultdict(lambda: (set(), set()))
+    for channel in (0, 1):
+        for cut in iter_cuts(fbank_dir, channel):
+            for supervision in cut["supervisions"]:
+                speaker = supervision.get("custom", {}).get("attributes", {}).get("speaker")
+                if speaker and speaker.strip().lower() != "unknown":
+                    speakers[cut["recording"]["id"]][channel].add(speaker.strip())
+    return {
+        rec_id for rec_id, (left, right) in speakers.items()
+        if len(left) == len(right) == 1 and left != right
+    }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fbank-dir", type=Path, required=True)
+    parser.add_argument("--fbank-dir", type=Path, nargs="+", required=True,
+                        help="One or more fbank dirs; their train texts share one BPE.")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
-    targets, _ = load_smoothconv_dyads(args.fbank_dir, "train")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     count = 0
     with args.output.open("x", encoding="utf-8") as output:
-        for cut in targets:
-            if cut.custom["asr_valid"]:
-                text = " ".join(cut.supervisions[0].text.split())
-                if text:
-                    output.write(text + "\n")
-                    count += 1
+        for fbank_dir in args.fbank_dir:
+            recordings = dyad_recordings(fbank_dir)
+            for channel in (0, 1):
+                for cut in iter_cuts(fbank_dir, channel):
+                    custom = cut.get("custom") or {}
+                    if (custom.get("target_channel") != channel
+                            or cut["recording"]["id"] not in recordings
+                            or not custom.get("asr_valid")
+                            or len(cut["supervisions"]) != 1):
+                        continue
+                    text = " ".join(cut["supervisions"][0].get("text", "").split())
+                    if text:
+                        output.write(text + "\n")
+                        count += 1
+            print(f"{fbank_dir}: {len(recordings)} two-speaker recordings, "
+                  f"{count} training utterances so far")
     print(f"Wrote {count} training utterances to {args.output}")
 
 

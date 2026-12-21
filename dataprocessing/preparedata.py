@@ -25,6 +25,11 @@ from lhotse import CutSet, Recording, RecordingSet, SupervisionSegment, Supervis
 from lhotse.cut import MonoCut, MultiCut
 from lhotse.qa import validate_recordings_and_supervisions
 
+if __package__:
+    from . import annotate_vad_vap
+else:
+    import annotate_vad_vap
+
 
 def save_manifest(manifest, path):
     """Write portable JSONL, including on Windows with a GBK locale.
@@ -352,10 +357,16 @@ def prepare_duplex_recording(annotation_path, data_dir, sampling_rate=16000,
 
 def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate=16000,
                     text_mode="plain", dev_ratio=0.1, test_ratio=0.1, seed=42,
-                    overwrite=False, dataset_format="smoothconv"):
+                    overwrite=False, dataset_format="smoothconv",
+                    assume_annotated_gaps_silent=False, refine_vad_with_silero=False):
     data_dir, output_dir = Path(data_dir).resolve(), Path(output_dir).resolve()
     if dataset_format not in ("smoothconv", "duplexconv"):
         raise ValueError(f"Unsupported dataset format: {dataset_format}")
+    label_activity = dataset_format == "smoothconv"
+    if assume_annotated_gaps_silent and refine_vad_with_silero:
+        raise ValueError("Choose either the annotated gaps option or Silero refinement")
+    if not label_activity and (assume_annotated_gaps_silent or refine_vad_with_silero):
+        raise ValueError("VAD labeling options are available for SmoothConv")
     if not data_dir.is_dir():
         raise NotADirectoryError(data_dir)
     if dataset_format == "duplexconv":
@@ -401,14 +412,17 @@ def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate
 
     splits = split_conversations(
         (conversation_key(p) for p in annotations), dev_ratio, test_ratio, seed)
-    filenames = [f"{kind}_{split}.jsonl.gz"
-                 for split in ("train", "dev", "test")
-                 for kind in ("recordings", "supervisions", "smoothconv_cuts")]
+    split_names = ("train", "dev", "test")
+    manifest_kinds = ("recordings", "supervisions", "cuts")
+    if label_activity:
+        manifest_kinds += ("vad",)
+    filenames = [f"{'smoothconv_cuts' if kind == 'cuts' else kind}_{split}.jsonl.gz"
+                 for split in split_names for kind in manifest_kinds]
     filenames += ["speech_event_labels.json", "turn_labels.json", "prepare_summary.json"]
     existing = [str(output_dir / name) for name in filenames if (output_dir / name).exists()]
     if existing and not overwrite:
         raise FileExistsError(f"Outputs already exist; use --overwrite: {existing}")
-    split_names = ("train", "dev", "test")
+    detector = annotate_vad_vap.SileroDetector() if refine_vad_with_silero else None
     stats_acc = {s: Counter() for s in split_names}
     event_counts, channel_counts, turn_counts = Counter(), Counter(), Counter()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -423,17 +437,31 @@ def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate
             raw = {
                 (s, kind): stack.enter_context(gzip.open(
                     staging / f"{kind}_{s}.jsonl.gz", "wt", encoding="utf-8"))
-                for s in split_names for kind in ("recordings", "supervisions", "cuts")
+                for s in split_names for kind in manifest_kinds
             }
             for index, path in enumerate(annotations, 1):
                 recording, supervisions, cuts = prepare_recording(
                     path, data_dir, cut_mode, sampling_rate, text_mode,
                     dataset_format=dataset_format, wav_index=wav_index)
-                # Validation does not load audio samples.
+                # Silero refinement loads audio after manifest validation.
                 validate_recordings_and_supervisions(
                     RecordingSet.from_recordings([recording]),
                     SupervisionSet.from_segments(supervisions))
                 split = splits[conversation_key(path)]
+                if label_activity and sorted(recording.channel_ids) == [0, 1]:
+                    activity = annotate_vad_vap.annotate_recording(
+                        recording, path, assume_annotated_gaps_silent, detector)
+                    dump(raw[split, "vad"], {"recording_id": recording.id,
+                                            "vad_100hz": activity.vad.tolist()})
+                    for cut in cuts:
+                        start_sample = round(cut.start * recording.sampling_rate)
+                        frame_labels = activity.for_cut(start_sample, cut.num_samples)
+                        cut.custom.update(frame_labels)
+                        vap = frame_labels["vap_25hz"]
+                        stats_acc[split]["vap_steps"] += len(vap)
+                        stats_acc[split]["valid_vap_steps"] += len(vap) - vap.count(
+                            annotate_vad_vap.IGNORE)
+                    stats_acc[split]["vad_recordings"] += 1
                 dump(raw[split, "recordings"], recording.to_dict())
                 for supervision in supervisions:
                     dump(raw[split, "supervisions"], supervision.to_dict())
@@ -482,6 +510,8 @@ def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate
                      "cuts": "smoothconv_cuts"}
             Path(staging / f"recordings_{split}.jsonl.gz").replace(
                 output_dir / f"recordings_{split}.jsonl.gz")
+            if label_activity:
+                (staging / f"vad_{split}.jsonl.gz").replace(output_dir / f"vad_{split}.jsonl.gz")
             for kind in ("supervisions", "cuts"):
                 with gzip.open(staging / f"{kind}_{split}.jsonl.gz", "rt",
                                encoding="utf-8") as src, \
@@ -510,6 +540,11 @@ def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate
         "turn_ignore_index": -100,
         "speech_event_counts": dict(sorted(event_counts.items())), "splits": {},
     }
+    if label_activity:
+        summary["activity_label_mode"] = (
+            "silero" if refine_vad_with_silero else
+            "annotated_gaps_silent" if assume_annotated_gaps_silent else "annotation_only"
+        )
     for split in split_names:
         acc = stats_acc[split]
         stats = {
@@ -522,6 +557,10 @@ def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate
             "floor_conflict_cuts": acc["floor_conflict_cuts"],
             "conversation_ids": sorted(g for g, value in splits.items() if value == split),
         }
+        if label_activity:
+            stats["vad_recordings"] = acc["vad_recordings"]
+            stats["vap_steps"] = acc["vap_steps"]
+            stats["valid_vap_steps"] = acc["valid_vap_steps"]
         summary["splits"][split] = stats
         logging.info("%s: %d recordings, %d cuts", split, stats["recordings"], stats["cuts"])
         if not stats["cuts"]:
@@ -551,6 +590,7 @@ def get_args():
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--dataset-format", choices=("smoothconv", "duplexconv"),
                         default="smoothconv", help="Input dataset annotation format")
+    annotate_vad_vap.add_vad_arguments(parser)
     args = parser.parse_args()
     if args.sampling_rate < 0:
         parser.error("--sampling-rate must be nonnegative")

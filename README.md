@@ -63,6 +63,13 @@ python -m dataprocessing.preparedata `
 - **数据划分**。从文件名中取第一个 `_seg数字` 之前的部分作为会话 ID。同一会话的不同片段始终进入同一个 split。约 8∶1∶1 的比例针对会话数，录音数和句子数会有所不同。
 - **切分**。读取 `instances`，跳过 `sensitiveRedacted=true` 的区间。根据 `start`、`end` 和 `channelIndex` 建立监督，边界对齐到采样点。Recording 记录原始音频和延迟重采样操作。Cut 保留这段时间内的所有通道，监督只属于标注通道。
 - **文本**。`raw` 保留原始标记。判断 `asr_valid` 时会先移除尖括号标签并清理首尾空白。因此只含 `<pause>` 的句子没有有效 ASR 监督，仍可贡献 Turn 损失。`plain` 会直接去掉标记，无法再从这些文本学习带停顿的转写。
+- **双轨活动标注**。SmoothConv 的物理双轨录音生成 `vad_{train,dev,test}.jsonl.gz`，按 `recording_id` 保存 `vad_100hz`。双轨录音的 Cut 在 `custom` 中携带 `vad_25hz` 和 `vap_25hz`，决策步从 Cut 起点每 40 ms 计算一次，VAP 可以使用同一录音中 Cut 之后的活动。Fbank 清单会保留这些字段；训练批次还需接入编码器时间对齐。
+
+默认用人工片段生成粗粒度 VAD，未覆盖和脱敏区间记为 `-100`。确认语音标注完整时可加 `--assume-annotated-gaps-silent`。安装 `silero-vad` 后可用 `--refine-vad-with-silero` 逐轨细化，两种选项互斥。也可以用 [annotate_vad_vap.py](dataprocessing/annotate_vad_vap.py) 单独查看一对 WAV/JSON 的标注。
+
+```powershell
+python -m dataprocessing.annotate_vad_vap --annotation example.json --output activity.json
+```
 
 也支持 DuplexConv：在 [scripts/prepare_duplexconv_data.sh](scripts/prepare_duplexconv_data.sh) 中先修改 `DATA_DIR` 等路径，再运行脚本。该格式从 `json/` 下的标注和 `audios/` 下的同名 WAV 构建数据，仅处理双轨录音；其 Turn 标签来自标注的 `state`。训练和数据集解码复用同一配对流程，参数名仍为 `--smoothconv-fbank-dir`，应传入 DuplexConv 的 Fbank 目录，并使用其配套词表。下文的数据示例和统计针对 SmoothConv，不应套用于 DuplexConv。
 
@@ -79,6 +86,7 @@ dataprocessing/
 ├── smoothconv_cuts/
 │   ├── recordings_{train,dev,test}.jsonl.gz
 │   ├── supervisions_{train,dev,test}.jsonl.gz
+│   ├── vad_{train,dev,test}.jsonl.gz
 │   ├── smoothconv_cuts_{train,dev,test}.jsonl.gz
 │   ├── speech_event_labels.json
 │   ├── turn_labels.json

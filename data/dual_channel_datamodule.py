@@ -1,11 +1,14 @@
 import argparse
 from collections import defaultdict
+import gzip
 import inspect
+import json
 import logging
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from lhotse import CutSet, Fbank, FbankConfig, load_manifest_lazy
@@ -18,6 +21,38 @@ from lhotse.dataset import (
 from lhotse.dataset.input_strategies import AudioSamples, OnTheFlyFeatures, PrecomputedFeatures
 from lhotse.dataset.collation import collate_features
 from torch.utils.data import DataLoader
+
+from dataprocessing.annotate_vad_vap import ActivityLabels, IGNORE
+
+
+def align_activity_labels(targets, path, frame_timing):
+    """Recompute cut labels at the frontend's decision times using recording VAD."""
+    if not path.is_file():
+        if any("vad_25hz" in cut.custom for cut in targets):
+            logging.warning("Missing %s; using the nominal 25 Hz cut labels", path)
+        return
+    by_recording = defaultdict(list)
+    for cut in targets:
+        by_recording[cut.recording_id].append(cut)
+    first_seconds, step_seconds = frame_timing
+    with gzip.open(path, "rt", encoding="utf-8") as stream:
+        for line in stream:
+            item = json.loads(line)
+            cuts = by_recording.pop(item["recording_id"], [])
+            if not cuts:
+                continue
+            recording = cuts[0].recording
+            rate = item.get("sample_rate", recording.sampling_rate)
+            samples = item.get("num_samples", recording.num_samples)
+            vad = np.asarray(item["vad_100hz"], dtype=np.int8)
+            labels = ActivityLabels(vad, samples, rate)
+            first = round(first_seconds * rate)
+            step = round(step_seconds * rate)
+            for cut in cuts:
+                start = round(cut.start * rate)
+                end = round((cut.start + cut.duration) * rate)
+                cut.custom.update(labels.for_cut(start, end - start, first, step))
+
 
 def str2bool(value):
     # Keep data loading independent of the ASR decoder dependencies.
@@ -93,7 +128,7 @@ class SmoothConvDyadicDataset:
                 for key, value in supervisions.items()
             }
 
-        return {
+        batch = {
             "inputs": torch.stack((ch0, ch1), dim=1),
             "input_lens": lengths,
             "inputs_ch0": ch0,
@@ -113,6 +148,16 @@ class SmoothConvDyadicDataset:
             "floor_label_id": torch.tensor([meta.get("floor_label_id", -100) for meta in metadata]),
             "asr_valid": torch.tensor([meta["asr_valid"] for meta in metadata]),
         }
+        if any("vad_25hz" in meta or "vap_25hz" in meta for meta in metadata):
+            vad = [torch.as_tensor(meta.get("vad_25hz", []), dtype=torch.float32).reshape(-1, 2)
+                   for meta in metadata]
+            vap = [torch.as_tensor(meta.get("vap_25hz", []), dtype=torch.long)
+                   for meta in metadata]
+            batch["vad_labels"] = torch.nn.utils.rnn.pad_sequence(
+                vad, batch_first=True, padding_value=IGNORE).transpose(1, 2)
+            batch["vap_labels"] = torch.nn.utils.rnn.pad_sequence(
+                vap, batch_first=True, padding_value=IGNORE)
+        return batch
 
 
 def load_smoothconv_dyads(feature_dir: Path, split: str) -> Tuple[CutSet, CutSet]:
@@ -258,8 +303,9 @@ class DualChannelK2SpeechRecognitionDataset:
 class DualAsrFbankDataModule:
     """DataModule for dual-channel k2 ASR experiments."""
 
-    def __init__(self, args: argparse.Namespace):
+    def __init__(self, args: argparse.Namespace, activity_frame_timing=None):
         self.args = args
+        self.activity_frame_timing = activity_frame_timing
         self.smoothconv_fbank_dir = getattr(args, "smoothconv_fbank_dir", None)
         if self.smoothconv_fbank_dir is not None and args.on_the_fly_feats:
             raise ValueError("SmoothConv dyads require precomputed Fbanks")
@@ -292,6 +338,8 @@ class DualAsrFbankDataModule:
             "--smoothconv-fbank-dir", type=Path,
             help="Directory with split/channel_N.jsonl.gz from compute_fbank.py",
         )
+        group.add_argument("--activity-manifest-dir", type=Path,
+                           help="Directory containing vad_<split>.jsonl.gz (default: Fbank parent)")
         group.add_argument("--max-duration", type=float, default=200.0)
         group.add_argument("--bucketing-sampler", type=str2bool, default=True)
         group.add_argument("--num-buckets", type=int, default=30)
@@ -332,11 +380,12 @@ class DualAsrFbankDataModule:
             return OnTheFlyFeatures(Fbank(FbankConfig(num_mel_bins=80)))
         return PrecomputedFeatures()
 
-    def _input_transforms(self, train: bool):
+    def _input_transforms(self, train: bool, frame_labels: bool = False):
         input_transforms = []
         if train and self.args.enable_spec_aug:
             logging.info("Enable SpecAugment")
-            logging.info(f"Time warp factor: {self.args.spec_aug_time_warp_factor}")
+            time_warp_factor = 0 if frame_labels else self.args.spec_aug_time_warp_factor
+            logging.info("Time warp factor: %s", time_warp_factor)
             num_frame_masks = 10
             num_frame_masks_parameter = inspect.signature(
                 SpecAugment.__init__
@@ -345,7 +394,7 @@ class DualAsrFbankDataModule:
                 num_frame_masks = 2
             input_transforms.append(
                 SpecAugment(
-                    time_warp_factor=self.args.spec_aug_time_warp_factor,
+                    time_warp_factor=time_warp_factor,
                     num_frame_masks=num_frame_masks,
                     features_mask_size=27,
                     num_feature_masks=2,
@@ -354,7 +403,7 @@ class DualAsrFbankDataModule:
             )
         return input_transforms
 
-    def _make_dataset(self, cuts_ch1: CutSet, train: bool):
+    def _make_dataset(self, cuts_ch1: CutSet, train: bool, frame_labels: bool = False):
         if self.args.concatenate_cuts:
             logging.warning(
                 "--concatenate-cuts is ignored in the simple dual-channel dataset. "
@@ -368,7 +417,8 @@ class DualAsrFbankDataModule:
         if self.smoothconv_fbank_dir is not None:
             raw = getattr(self.args, "use_raw_wav", False)
             return SmoothConvDyadicDataset(
-                cuts_ch1, [] if raw else self._input_transforms(train), self.args.return_cuts,
+                cuts_ch1, [] if raw else self._input_transforms(train, frame_labels),
+                self.args.return_cuts,
                 use_raw_wav=raw, sample_rate=getattr(self.args, "sample_rate", 16000),
             )
         return DualChannelK2SpeechRecognitionDataset(
@@ -386,7 +436,9 @@ class DualAsrFbankDataModule:
     ) -> DataLoader:
         
         cuts_ch0, cuts_ch1 = cuts_train
-        train = self._make_dataset(cuts_ch1, train=True)
+        frame_labels = self.smoothconv_fbank_dir is not None and any(
+            "vad_25hz" in cut.custom or "vap_25hz" in cut.custom for cut in cuts_ch0)
+        train = self._make_dataset(cuts_ch1, train=True, frame_labels=frame_labels)
 
         if self.args.bucketing_sampler:
             logging.info("Using DynamicBucketingSampler on paired cut IDs.")
@@ -450,7 +502,13 @@ class DualAsrFbankDataModule:
 
     def _load_pair(self, split: str) -> Tuple[CutSet, CutSet]:
         if self.smoothconv_fbank_dir is not None:
-            return load_smoothconv_dyads(self.smoothconv_fbank_dir, split)
+            targets, partners = load_smoothconv_dyads(self.smoothconv_fbank_dir, split)
+            if self.activity_frame_timing is not None:
+                directory = (getattr(self.args, "activity_manifest_dir", None)
+                             or self.smoothconv_fbank_dir.parent)
+                align_activity_labels(targets, directory / f"vad_{split}.jsonl.gz",
+                                      self.activity_frame_timing)
+            return targets, partners
         filename = f"reazonspeech_cuts_{split}.jsonl.gz"
         logging.info(f"Loading dual-channel {split} cuts")
         cuts_ch0 = load_manifest_lazy(self.manifest_dir_ch0 / filename)

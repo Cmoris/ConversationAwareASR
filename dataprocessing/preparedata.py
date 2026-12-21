@@ -54,6 +54,10 @@ def split_conversations(group_ids, dev_ratio=0.1, test_ratio=0.1, seed=42):
     groups = sorted(set(group_ids))
     random.Random(seed).shuffle(groups)
     n_dev, n_test = int(len(groups) * dev_ratio), int(len(groups) * test_ratio)
+    want_dev, want_test = int(dev_ratio > 0), int(test_ratio > 0)
+    if len(groups) >= 1 + want_dev + want_test:
+        n_dev = min(max(n_dev, want_dev), len(groups) - 1 - want_test)
+        n_test = min(max(n_test, want_test), len(groups) - 1 - n_dev)
     return {g: "dev" if i < n_dev else "test" if i < n_dev + n_test else "train"
             for i, g in enumerate(groups)}
 
@@ -260,14 +264,37 @@ def prepare_duplex_recording(annotation_path, data_dir, sampling_rate=16000,
         raise ValueError(
             f"{annotation_path}: WAV has {recording.num_channels} channels, expected 2")
 
+    diarization = annotate_vad_vap.duplex_speaker_tracks(annotation)
+
+    def speaker_ids(segments):
+        return {value.strip() for segment in segments
+                if isinstance(segment, dict) and isinstance(value := segment.get("speaker"), str)
+                and value.strip() and value.strip().lower() != "unknown"}
+
     supervisions, cuts = [], []
     seen = set()
     for channel, lane in enumerate(lanes):
         if not isinstance(lane, list):
             raise ValueError(f"{annotation_path}: ASR track {channel} must be a list")
+        if not all(isinstance(segment, dict) for segment in lane):
+            raise ValueError(f"{annotation_path}: invalid track {channel} segment")
+        recording_speakers = speaker_ids(diarization.get(channel, []))
+        speakers = recording_speakers
+        if not recording_speakers:
+            speakers = speaker_ids(
+                item for segment in lane if isinstance(local := segment.get("speaker"), dict)
+                for item in local.get("segments") or []
+            )
+        if len(speakers) > 1:
+            # A lane containing multiple identified speakers is ineligible for dyadic ASR.
+            speaker = None
+        else:
+            speaker = next(iter(speakers), f"lane_{channel}")
+            if speakers and not recording_speakers:
+                speaker = f"lane_{channel}/{speaker}"
         for index, segment in enumerate(lane):
-            if not isinstance(segment, dict):
-                raise ValueError(f"{annotation_path}: invalid track {channel} segment")
+            if segment.get("sensitiveRedacted") is True:
+                continue
             try:
                 start_ms = float(segment["startInMs"])
                 end_ms = float(segment["endInMs"])
@@ -306,18 +333,8 @@ def prepare_duplex_recording(annotation_path, data_dir, sampling_rate=16000,
                 if annotation_id in seen:
                     raise ValueError(f"duplicate annotation id: {annotation_id}")
                 seen.add(annotation_id)
-                original_speaker = segment.get("speaker", {})
-                speaker_ids = []
-                if isinstance(original_speaker, dict):
-                    for speaker_segment in original_speaker.get("segments", []):
-                        if isinstance(speaker_segment, dict):
-                            speaker = speaker_segment.get("speaker")
-                            if isinstance(speaker, str) and speaker:
-                                speaker_ids.append(speaker)
-                speaker = speaker_ids[0] if speaker_ids else f"lane_{channel}"
-
                 attributes = {
-                    "speaker": f"duplex_lane_{channel}/{speaker}",
+                    "speaker": speaker,
                     "turn": turn,
                     "speech event": events,
                     "duplex_track": channel,
@@ -339,7 +356,7 @@ def prepare_duplex_recording(annotation_path, data_dir, sampling_rate=16000,
                     start=start, duration=end - start, channel=channel,
                     text=plain_text if text_mode == "plain" else raw_text,
                     language=segment.get("LID", "Chinese") or "Chinese",
-                    speaker=f"{group}/{attributes['speaker']}", custom=custom,
+                    speaker=f"{group}/{speaker}" if speaker else None, custom=custom,
                 )
                 supervisions.append(supervision)
                 channels = sorted(recording.channel_ids)
@@ -362,11 +379,8 @@ def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate
     data_dir, output_dir = Path(data_dir).resolve(), Path(output_dir).resolve()
     if dataset_format not in ("smoothconv", "duplexconv"):
         raise ValueError(f"Unsupported dataset format: {dataset_format}")
-    label_activity = dataset_format == "smoothconv"
     if assume_annotated_gaps_silent and refine_vad_with_silero:
         raise ValueError("Choose either the annotated gaps option or Silero refinement")
-    if not label_activity and (assume_annotated_gaps_silent or refine_vad_with_silero):
-        raise ValueError("VAD labeling options are available for SmoothConv")
     if not data_dir.is_dir():
         raise NotADirectoryError(data_dir)
     if dataset_format == "duplexconv":
@@ -413,9 +427,7 @@ def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate
     splits = split_conversations(
         (conversation_key(p) for p in annotations), dev_ratio, test_ratio, seed)
     split_names = ("train", "dev", "test")
-    manifest_kinds = ("recordings", "supervisions", "cuts")
-    if label_activity:
-        manifest_kinds += ("vad",)
+    manifest_kinds = ("recordings", "supervisions", "cuts", "vad")
     filenames = [f"{'smoothconv_cuts' if kind == 'cuts' else kind}_{split}.jsonl.gz"
                  for split in split_names for kind in manifest_kinds]
     filenames += ["speech_event_labels.json", "turn_labels.json", "prepare_summary.json"]
@@ -448,10 +460,12 @@ def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate
                     RecordingSet.from_recordings([recording]),
                     SupervisionSet.from_segments(supervisions))
                 split = splits[conversation_key(path)]
-                if label_activity and sorted(recording.channel_ids) == [0, 1]:
+                if sorted(recording.channel_ids) == [0, 1]:
                     activity = annotate_vad_vap.annotate_recording(
-                        recording, path, assume_annotated_gaps_silent, detector)
+                        recording, path, assume_annotated_gaps_silent, detector, dataset_format)
                     dump(raw[split, "vad"], {"recording_id": recording.id,
+                                            "num_samples": recording.num_samples,
+                                            "sample_rate": recording.sampling_rate,
                                             "vad_100hz": activity.vad.tolist()})
                     for cut in cuts:
                         start_sample = round(cut.start * recording.sampling_rate)
@@ -510,8 +524,7 @@ def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate
                      "cuts": "smoothconv_cuts"}
             Path(staging / f"recordings_{split}.jsonl.gz").replace(
                 output_dir / f"recordings_{split}.jsonl.gz")
-            if label_activity:
-                (staging / f"vad_{split}.jsonl.gz").replace(output_dir / f"vad_{split}.jsonl.gz")
+            (staging / f"vad_{split}.jsonl.gz").replace(output_dir / f"vad_{split}.jsonl.gz")
             for kind in ("supervisions", "cuts"):
                 with gzip.open(staging / f"{kind}_{split}.jsonl.gz", "rt",
                                encoding="utf-8") as src, \
@@ -540,11 +553,12 @@ def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate
         "turn_ignore_index": -100,
         "speech_event_counts": dict(sorted(event_counts.items())), "splits": {},
     }
-    if label_activity:
-        summary["activity_label_mode"] = (
-            "silero" if refine_vad_with_silero else
-            "annotated_gaps_silent" if assume_annotated_gaps_silent else "annotation_only"
-        )
+    summary["activity_label_mode"] = (
+        "duplexconv_native_or_segments" if dataset_format == "duplexconv" else
+        "annotated_gaps_silent" if assume_annotated_gaps_silent else "annotation_only"
+    )
+    if refine_vad_with_silero:
+        summary["activity_label_mode"] += "_with_silero"
     for split in split_names:
         acc = stats_acc[split]
         stats = {
@@ -557,10 +571,9 @@ def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate
             "floor_conflict_cuts": acc["floor_conflict_cuts"],
             "conversation_ids": sorted(g for g, value in splits.items() if value == split),
         }
-        if label_activity:
-            stats["vad_recordings"] = acc["vad_recordings"]
-            stats["vap_steps"] = acc["vap_steps"]
-            stats["valid_vap_steps"] = acc["valid_vap_steps"]
+        stats["vad_recordings"] = acc["vad_recordings"]
+        stats["vap_steps"] = acc["vap_steps"]
+        stats["valid_vap_steps"] = acc["valid_vap_steps"]
         summary["splits"][split] = stats
         logging.info("%s: %d recordings, %d cuts", split, stats["recordings"], stats["cuts"])
         if not stats["cuts"]:

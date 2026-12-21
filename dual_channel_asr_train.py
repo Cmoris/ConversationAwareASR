@@ -1075,6 +1075,24 @@ def filter_training_pairs(pair, max_duration):
     return targets, partners.filter(lambda cut: cut.id in ids)
 
 
+def activity_frame_timing(params):
+    """Return the first frontend observation end and output stride in seconds."""
+    if params.use_raw_wav:
+        receptive_field = stride = 1
+        for _, kernel, layer_stride in params.feature_enc_layers:
+            receptive_field += (kernel - 1) * stride
+            stride *= layer_stride
+        # Each encoder output groups two consecutive frontend frames.
+        return (receptive_field + stride) / params.sample_rate, 2 * stride / params.sample_rate
+
+    # The Conv2d frontend sees nine 10 ms Fbank frames at a time, with stride
+    # two. The second frontend frame in the output pair ends at Fbank index 10.
+    # Zipformer ConvNeXt (and noncausal Zapformer) reads three more 20 ms frames.
+    right_context = 0.060 if params.encoder_type == "zipformer" or not params.causal else 0.0
+    # Frame 0 is centered at 5 ms and has a 25 ms analysis window.
+    return 0.1175 + right_context, 0.040
+
+
 @torch.inference_mode()
 def predict_batch(model, sp, batch, turn_label_names):
     """Decode both lanes; the turn is read at each lane's last frame."""
@@ -1211,7 +1229,7 @@ def run(rank, world_size, args):
     if params.inf_check:
         register_inf_check_hooks(model)
 
-    corpus = DualAsrFbankDataModule(args)
+    corpus = DualAsrFbankDataModule(args, activity_frame_timing(params))
     train_cuts = filter_training_pairs(corpus.train_cuts(), params.max_cut_duration)
 
     # The eager paired cuts support epoch checkpointing without sampler state.
@@ -1387,6 +1405,9 @@ def main():
     world_size = args.world_size
     assert world_size >= 1
     if world_size > 1:
+        devices = torch.cuda.device_count()
+        if devices < world_size or not torch.distributed.is_nccl_available():
+            parser.error(f"DDP needs {world_size} CUDA devices and NCCL (visible devices: {devices})")
         mp.spawn(run, args=(world_size, args), nprocs=world_size, join=True)
     else:
         run(rank=0, world_size=1, args=args)

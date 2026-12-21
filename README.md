@@ -1,6 +1,6 @@
 # ConversationAwareASR · 双通道语音识别与话轮分类
 
-给定一段时间对齐的双人音频，训练样本提供其中一人的转写和这句话的 Turn 类型。两个通道分别经过共享 Encoder，选择器逐帧判断哪一路是主导说话人，模型输出主导说话人的通道（`speaker`）、转写和 Turn 预测。训练时用样本的目标通道监督选择器。模型对两个通道完全对称：交换输入通道只会交换 `speaker`，转写和 Turn 不变。同一时间窗内两人都有标注时，模型只能输出其中更主导的一方。
+模型接收时间对齐的双轨音频，经过共享 Encoder 和跨轨交互后，分别输出两轨的 ASR、句段边界、Turn 和 VAD，并联合预测双轨 VAP。当前句级 Cut 为目标轨提供转写和句末监督，为两轨提供可用的活动监督。
 
 本文覆盖 [数据构建](#数据构建)、[模型架构](#模型架构)、[训练流程](#训练流程) 和 [解码与评估](#解码与评估)。已有配对清单、特征和词表时，可直接从训练开始。
 
@@ -60,10 +60,10 @@ python -m dataprocessing.preparedata `
   --dev-ratio 0.1 --test-ratio 0.1 --seed 42
 ```
 
-- **数据划分**。从文件名中取第一个 `_seg数字` 之前的部分作为会话 ID。同一会话的不同片段始终进入同一个 split。约 8∶1∶1 的比例针对会话数，录音数和句子数会有所不同。
+- **数据划分**。从文件名中取第一个 `_seg数字` 之前的部分作为 SmoothConv 会话 ID。同一会话的不同片段始终进入同一个 split。划分按会话数计算。会话数足够时，为每个比例为正的 split 至少分配一个会话，三个会话按默认比例各分到一个 split。
 - **切分**。读取 `instances`，跳过 `sensitiveRedacted=true` 的区间。根据 `start`、`end` 和 `channelIndex` 建立监督，边界对齐到采样点。Recording 记录原始音频和延迟重采样操作。Cut 保留这段时间内的所有通道，监督只属于标注通道。
 - **文本**。`raw` 保留原始标记。判断 `asr_valid` 时会先移除尖括号标签并清理首尾空白。因此只含 `<pause>` 的句子没有有效 ASR 监督，仍可贡献 Turn 损失。`plain` 会直接去掉标记，无法再从这些文本学习带停顿的转写。
-- **双轨活动标注**。SmoothConv 的物理双轨录音生成 `vad_{train,dev,test}.jsonl.gz`，按 `recording_id` 保存 `vad_100hz`。双轨录音的 Cut 在 `custom` 中携带 `vad_25hz` 和 `vap_25hz`，决策步从 Cut 起点每 40 ms 计算一次，VAP 可以使用同一录音中 Cut 之后的活动。Fbank 清单会保留这些字段；训练批次还需接入编码器时间对齐。
+- **双轨活动标注**。SmoothConv 和 DuplexConv 的物理双轨录音生成 `vad_{train,dev,test}.jsonl.gz`，按 `recording_id` 保存 `vad_100hz`。Cut 的 `custom` 保留按名义 40 ms 步长生成的 `vad_25hz` 和 `vap_25hz`。训练以录音级 VAD 为源，按当前前端的观察窗口重新生成批次标签。VAP 可使用同一录音中 Cut 之后的活动。
 
 默认用人工片段生成粗粒度 VAD，未覆盖和脱敏区间记为 `-100`。确认语音标注完整时可加 `--assume-annotated-gaps-silent`。安装 `silero-vad` 后可用 `--refine-vad-with-silero` 逐轨细化，两种选项互斥。也可以用 [annotate_vad_vap.py](dataprocessing/annotate_vad_vap.py) 单独查看一对 WAV/JSON 的标注。
 
@@ -71,7 +71,7 @@ python -m dataprocessing.preparedata `
 python -m dataprocessing.annotate_vad_vap --annotation example.json --output activity.json
 ```
 
-也支持 DuplexConv：在 [scripts/prepare_duplexconv_data.sh](scripts/prepare_duplexconv_data.sh) 中先修改 `DATA_DIR` 等路径，再运行脚本。该格式从 `json/` 下的标注和 `audios/` 下的同名 WAV 构建数据，仅处理双轨录音；其 Turn 标签来自标注的 `state`。训练和数据集解码复用同一配对流程，参数名仍为 `--smoothconv-fbank-dir`，应传入 DuplexConv 的 Fbank 目录，并使用其配套词表。下文的数据示例和统计针对 SmoothConv，不应套用于 DuplexConv。
+DuplexConv 从 `json/` 和 `audios/` 下的同名文件构建双轨数据。Turn 来自 `state`，录音级说话人优先取 `speakerGlobal.byChannel`。活动标签优先使用原始帧级 VAD，缺失时使用逐轨说话人时间段，并补入未覆盖的 ASR 发声与附和。[数据构造脚本](scripts/prepare_duplexconv_data.sh) 支持通过环境变量设置 `DATA_DIR`、`CUTS_DIR` 和 `LANG_DIR`。设置 `SMOOTHCONV_CUTS_DIR` 可把 SmoothConv 的训练文本加入共享 BPE。
 
 ### 2. 按物理通道提取 Fbank
 
@@ -109,7 +109,7 @@ dataprocessing/
 
 [load_smoothconv_dyads 和 SmoothConvDyadicDataset](data/dual_channel_datamodule.py) 负责配对。录音必须恰好有两个物理通道，每个通道各有一个已知说话人，两人的身份不同。统计时忽略空值和 `unknown`。配对时检查录音 ID、起始时间、时长、帧数和特征维度。
 
-假设某句的 `target_channel=1`，监督来自物理通道 1；但 DataModule 仍将输入排列为 `[通道 0, 通道 1]`。另一人发言时监督会变化，输入顺序不变。`target_channel` 会随批次返回，但训练时没有传入模型；因此该字段不会显式控制识别对象。
+DataModule 始终按 `[通道 0, 通道 1]` 排列输入。`target_channel` 决定这条样本在哪一轨计算 ASR 和句末监督。VAD 保持两轨的物理顺序，VAP 的高四位对应通道 0。
 
 以下是字段示例，文本和标签用于说明数据格式。
 
@@ -131,9 +131,10 @@ dataprocessing/
 |---|---|---|
 | ASR | 目标 supervision 的文本及 `asr_valid` | 跳过该句的 ASR 损失 |
 | Turn | `turn_label_id`，每句一个类别 | ID 为 `-100`，交叉熵忽略，`turn_labels` 全零 |
-| Speech Event | 18 维 multi-hot，可同时标记多个事件 | `event_labels_present` 区分字段缺失与空列表 |
+| Boundary | 目标轨的末个有效编码帧 | 对方轨忽略 |
+| VAD / VAP | `vad_labels[B,2,U]` / `vap_labels[B,U]` | 补齐帧、不可靠区间和不足 2 秒的 VAP 未来窗口使用 `-100` |
 
-本次数据的 Turn 映射为 `backchannel=0`、`complete=1`、`incomplete=2`、`wait=3`。类别顺序以实际生成的两个标签 JSON 为准。**当前训练只优化 ASR 和 Turn**，Speech Event 向量保留在数据中。
+本次数据的 Turn 映射为 `backchannel=0`、`complete=1`、`incomplete=2`、`wait=3`。类别顺序以实际生成的标签 JSON 为准。Speech Event 向量保留在数据中，供后续任务使用。
 
 ### 4. 从训练集构建 BPE
 
@@ -234,25 +235,18 @@ WAV 模式仍读取配对清单中的录音路径、边界和标签，直接从�
 
 新方案的 `--position-base` 默认为 10000。RoPE 的 `--partial-rotary-factor` 默认为 1，设为 0.5 时旋转每个 Q/K 头的前一半维度，向下取偶数。
 
-[dual_model.py](model/dual_model.py) 的 `fuse_encoder_outputs` 负责以下步骤，WAV 模型继承同一实现。
-
-1. **逐帧选择**。对每个通道 c，用共享 MLP 从 `[H_c, H_{1-c}]` 计算一个分数，两通道 Softmax 得到 w₀、w₁。主导流 `S = w₀H₀ + w₁H₁`，对方流 `O = w₁H₀ + w₀H₁`。权重共享使模型对通道顺序对称，无需交换通道的数据增强。选择只看当前帧，满足流式因果性。
-2. **主导说话人**。帧分数在有效帧上求均值，得到每句两个通道的 logits，与目标通道做交叉熵（`--selector-loss-scale`，默认 1）。解码输出其 argmax 作为 `speaker`。
-3. **联合表示**。`[S, O]` 经 MLP 压回 `D`，与 S 残差相加并归一化，屏蔽补齐帧。
-4. **两个任务头**。ASR 只读取融合后的序列。Turn 只对有效帧求均值，经过 MLP 输出每句一个 `[类别数]` logits 向量（上述 SmoothConv 数据为 `[4]`）。分类只使用声学表示，无需先生成转写。
-
-训练初期以 `--selector-teacher-prob`（默认 0.5）的概率用目标通道的 one-hot 代替选择权重，该概率在 `--selector-teacher-batches`（默认 20000）个 batch 内线性降到 0；验证和解码始终使用预测的权重。Turn 类别数由标签映射决定：默认读取 Fbank 目录的上一级中的 `turn_labels.json`，也可用 `--turn-labels` 指定；四类只是上述 SmoothConv 数据的例子。此结构与旧的拼接输入检查点不兼容，需要重新训练。
+[双轨模型](model/dual_model.py) 对两轨使用同一个 Encoder，再用跨轨交互更新各轨表示。ASR、Boundary、Turn 和 VAD 任务头逐轨计算，VAP 任务头按物理轨顺序拼接表示并输出 256 类。Turn 类别默认读取 Fbank 目录上一级的 `turn_labels.json`，也可用 `--turn-labels` 指定。
 
 ## 训练流程
 
 ### 启动与切换实验
 
-[dual_channel_asr_train.py](dual_channel_asr_train.py) 是双通道训练入口。[scripts/dual_channel_asr_train.sh](scripts/dual_channel_asr_train.sh) 当前配置为 2 卡、从第 31 轮续训到第 60 轮、不使用 FP16、因果 Zipformer，每批时长预算 300 秒；脚本未指定学习率，Python 默认值为 `0.015`。直接运行脚本要求实验目录已有第 30 轮检查点。多进程训练使用 NCCL。
+[dual_channel_asr_train.py](dual_channel_asr_train.py) 是双通道训练入口。[训练脚本](scripts/dual_channel_asr_train.sh) 默认使用单进程、因果 Zipformer、Fbank 和每批 200 秒时长预算，从第 1 轮开始。设置 `WORLD_SIZE` 或传入 `--world-size` 可启动多卡训练，需要足够的可见 GPU 和 NCCL。
 
 以下 Bash 命令会覆盖脚本中的同名参数。每个实验显式使用独立 `--exp-dir`，避免覆盖已有权重。
 
 ```bash
-# 当前续训配置，运行前确认检查点、可见 GPU 数量与显存
+# 默认单进程配置
 bash scripts/dual_channel_asr_train.sh
 
 # 单卡，Zapformer + Fbank + 部分 RoPE
@@ -272,12 +266,12 @@ bash scripts/dual_channel_asr_train.sh \
   --chunk-size 32 --left-context-frames 256 --exp-dir exp/zip_causal
 ```
 
-脚本显式指定 `--exp-dir zipformer/exp`。直接运行 Python 并省略 `--exp-dir` 时，默认目录从 `exp_smoothconv_dual` 开始，按配置追加 Encoder、WAV 和位置编码后缀。上面的新实验显式设置 `--base-lr 3e-4`；续训会加载检查点中的优化器和调度器状态。使用 DuplexConv 时还需覆盖 `--smoothconv-fbank-dir dataprocessing/duplexconv_cuts/fbank` 和 `--lang dataprocessing/duplexconv_bpe`。
+使用 DuplexConv 时传入 `--smoothconv-fbank-dir dataprocessing/duplexconv_cuts/fbank` 和 `--lang dataprocessing/shared_bpe`。录音级 VAD 默认从 Fbank 目录的上一级读取。如果特征单独存放，可以用 `--activity-manifest-dir` 指定 VAD 清单目录。
 
 ### 一次训练迭代
 
 1. 加载配对清单，筛掉超过 `--max-cut-duration`（默认 30 秒）或两个任务都没有监督的句子。保留短附和。按时长动态分桶采样，通过 Cut ID 取另一通道。
-2. 将有效转写编码为 BPE ID，构造 k2 RaggedTensor。一次前向传播得到联合序列和每句的 Turn logits。
+2. 将有效转写编码为 BPE ID，构造 k2 RaggedTensor。训练使用活动标签时，SpecAugment 保留时间和频率遮盖，关闭会移动标签位置的时间扭曲。
 3. Turn 对整批计算交叉熵，忽略 `-100`。ASR 单独筛选有效、非空且编码帧数足够的目标。开启 CTC 时，相邻重复 token 每对还需一个额外帧。因此没有有效转写的句子仍可训练分类器。
 4. 按权重合并损失，反向传播，使用 ScaledAdam 更新参数，Eden 调整学习率。支持 CUDA 混合精度。验证时关闭数据增强，按有效 Turn 数统计准确率。
 
@@ -286,7 +280,10 @@ bash scripts/dual_channel_asr_train.sh \
 ```text
 L = w_simple × L_simple_RNNT + w_pruned × L_pruned_RNNT
   + w_ctc × L_CTC + w_turn × L_Turn
+  + B × (0.2 × L_Boundary + 0.2 × L_VAD + 0.3 × L_VAP)
 ```
+
+`B` 是批次内的双轨样本数。Boundary、VAD 和 VAP 在有效帧上求均值后乘以 `B`。
 
 | 任务 | 控制参数 | 默认行为 |
 |---|---|---|

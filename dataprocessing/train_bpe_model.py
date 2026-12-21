@@ -57,6 +57,8 @@ def get_args():
         help="Vocabulary size for BPE training",
     )
     parser.add_argument("--model-type", choices=("unigram", "bpe"), default="unigram")
+    parser.add_argument("--allow-smaller-vocab", action="store_true",
+                        help="Use the pieces available in a small training corpus")
     parser.add_argument(
         "--user-defined-symbol", action="append", default=[],
         help="Keep this literal as one token. Repeat the option for multiple symbols.",
@@ -120,6 +122,7 @@ def main():
         spm.SentencePieceTrainer.train(
             input=train_text,
             vocab_size=vocab_size,
+            hard_vocab_limit=not args.allow_smaller_vocab,
             model_type=model_type,
             model_prefix=model_prefix,
             input_sentence_size=input_sentence_size,

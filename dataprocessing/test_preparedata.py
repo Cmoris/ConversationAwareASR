@@ -10,13 +10,23 @@ import wave
 from lhotse import CutSet, RecordingSet, SupervisionSet
 import numpy as np
 
-from dataprocessing.annotate_vad_vap import ActivityLabels, build_vad
+from dataprocessing.annotate_vad_vap import ActivityLabels, build_vad, duplex_native_vad
 from dataprocessing.preparedata import (
     assign_floor, conversation_id, prepare_dataset, prepare_recording, split_conversations,
 )
 
 
 class ActivityLabelsTest(unittest.TestCase):
+    def test_native_duplex_labels_and_shifted_decision(self):
+        native = {"vadFrmLenInMs": 20, "vadFlagPerFrmPerTrack": [[1, 0], [0, 1], [-100, 0]]}
+        self.assertEqual(duplex_native_vad(native, 65, 1000).tolist(),
+                         [[1, 0]] * 2 + [[0, 1]] * 2 + [[-100, 0]] * 2 + [[-100, -100]])
+        vad = np.zeros((300, 2), dtype=np.int8)
+        vad[:16, 0] = 1
+        labels = ActivityLabels(vad, 3000, 1000)
+        self.assertEqual(labels.for_cut(0, 120)["vap_25hz"][0], 128)
+        self.assertEqual(labels.for_cut(0, 120, first_decision_sample=120)["vap_25hz"], [0])
+
     def test_encoding_and_recording_tail(self):
         for a, b, code in [(0, 0, 0), (1, 0, 240), (0, 1, 15), (1, 1, 255)]:
             with self.subTest(a=a, b=b):
@@ -275,8 +285,36 @@ class PrepareSmoothConvTest(unittest.TestCase):
         self.assertEqual(conversation_id("123_ABC_seg9_active"), "123_ABC")
         self.assertEqual(split_conversations(["a", "b", "c"]),
                          split_conversations(["c", "b", "a"]))
+        self.assertEqual(set(split_conversations(["a", "b", "c"]).values()),
+                         {"train", "dev", "test"})
         with self.assertRaises(ValueError):
             split_conversations(["a"], dev_ratio=0.7, test_ratio=0.4)
+
+    def test_duplex_diarization_resolves_local_alias_and_supplies_activity(self):
+        original = self.make_pair(duration=4)
+        data_root = self.root / "duplex"
+        annotation = data_root / "Edu/json/sample.json"
+        audio = data_root / "Edu/audios/sample.wav"
+        annotation.parent.mkdir(parents=True)
+        audio.parent.mkdir(parents=True)
+        original.with_suffix(".wav").replace(audio)
+        lanes = [
+            [{"startInMs": 0, "endInMs": 500, "labels": {"txt": "a"}}],
+            [{"startInMs": 250, "endInMs": 750, "labels": {"txt": "b"},
+              "speaker": {"segments": [{"speaker": "LOCAL_ALIAS"}]}}],
+        ]
+        annotation.write_text(json.dumps({
+            "nTrack": 2, "asr": lanes, "speakerGlobal": {"byChannel": [
+                {"channel": 0, "segments": [{"speaker": "A", "startInMs": 0, "endInMs": 500}]},
+                {"channel": 1, "segments": [{"speaker": "B", "startInMs": 250, "endInMs": 750}]},
+            ]},
+        }), encoding="utf-8")
+        output = self.root / "duplex_cuts"
+        prepare_dataset(data_root, output, dataset_format="duplexconv", dev_ratio=0, test_ratio=0)
+        a, b = CutSet.from_file(output / "smoothconv_cuts_train.jsonl.gz")
+        self.assertEqual([cut.custom["attributes"]["speaker"] for cut in (a, b)], ["A", "B"])
+        self.assertIn([1, 1], a.custom["vad_25hz"])
+        self.assertTrue(all(value != -100 for value in a.custom["vap_25hz"]))
 
 
 if __name__ == "__main__":

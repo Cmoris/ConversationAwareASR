@@ -1,4 +1,4 @@
-"""Generate SmoothConv dual-channel VAD and VAP labels from one WAV/JSON pair."""
+"""Generate dual-channel VAD and VAP labels from one WAV/JSON pair."""
 
 import argparse
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
@@ -15,12 +15,67 @@ VAP_EDGES = (0, 20, 60, 120, 200)  # 10 ms frames relative to decision time
 VAP_WEIGHTS = np.array([128, 64, 32, 16, 8, 4, 2, 1])
 
 
-def read_instances(path):
-    with Path(path).open(encoding="utf-8") as stream:
-        data = json.load(stream, parse_float=Decimal)
+def read_instances(data, path):
     if not isinstance(data.get("instances"), list):
         raise ValueError(f"{path}: expected an instances list")
     return data["instances"]
+
+
+def duplex_speaker_tracks(data):
+    """Return the recording-level diarization segments keyed by physical channel."""
+    speaker_global = data.get("speakerGlobal")
+    if not isinstance(speaker_global, dict):
+        return {}
+    return {
+        track["channel"]: track.get("segments") or []
+        for track in speaker_global.get("byChannel") or []
+        if isinstance(track, dict) and type(track.get("channel")) is int
+        and track["channel"] in (0, 1)
+    }
+
+
+def duplex_instances(data):
+    """Use diarization for speech activity where available and ASR otherwise."""
+    tracks = duplex_speaker_tracks(data)
+    for channel, lane in enumerate(data["asr"]):
+        diarized = [(Decimal(str(s["startInMs"])) / 1000, Decimal(str(s["endInMs"])) / 1000)
+                    for s in tracks.get(channel, [])]
+        for start, end in diarized:
+            yield {"channelIndex": channel, "start": start, "end": end, "text": "<unclear>"}
+        for segment in lane:
+            start = Decimal(str(segment["startInMs"])) / 1000
+            end = Decimal(str(segment["endInMs"])) / 1000
+            state = str(segment.get("state") or "").strip()
+            turn = state[2:-2].strip() if state.startswith("<|") and state.endswith("|>") else None
+            redacted = segment.get("sensitiveRedacted") is True
+            if redacted or turn == "backchannel" or not any(
+                    lo < end and start < hi for lo, hi in diarized):
+                yield {"channelIndex": channel, "start": start, "end": end,
+                       "text": (segment.get("labels") or {}).get("txt", ""),
+                       "sensitiveRedacted": redacted, "attributes": {"turn": turn}}
+
+
+def duplex_native_vad(data, num_samples, sample_rate):
+    """Map complete native DuplexConv frame labels onto the 10 ms grid."""
+    if "vadFlagPerFrmPerTrack" not in data or "vadFrmLenInMs" not in data:
+        return None
+    frame_us = int(Decimal(str(data["vadFrmLenInMs"])) * 1000)
+    flags = np.asarray(data["vadFlagPerFrmPerTrack"])
+    if frame_us <= 0 or flags.ndim != 2 or flags.shape[1] != 2 or not len(flags):
+        raise ValueError("Expected positive DuplexConv VAD frame length and [T, 2] flags")
+    if not np.isin(flags, [0, 1, IGNORE]).all():
+        raise ValueError("Unsupported DuplexConv VAD frame values")
+    complete, partial = divmod(num_samples * 100, sample_rate)
+    starts = np.arange(complete, dtype=np.int64) * 10000
+    lo = np.minimum(starts // frame_us, len(flags))
+    hi = np.minimum((starts + 10000 + frame_us - 1) // frame_us, len(flags))
+    speech = np.pad((flags == 1).cumsum(axis=0), ((1, 0), (0, 0)))
+    unknown = np.pad((flags == IGNORE).cumsum(axis=0), ((1, 0), (0, 0)))
+    vad = np.full((complete + bool(partial), 2), IGNORE, dtype=np.int8)
+    covered = starts + 10000 <= len(flags) * frame_us
+    vad[:complete] = np.where(covered[:, None] & (unknown[hi] == unknown[lo]),
+                              speech[hi] > speech[lo], IGNORE)
+    return vad
 
 
 def frame_span(segment, num_frames):
@@ -104,19 +159,24 @@ class ActivityLabels:
     def _activity_at(self, time):
         # Units are 1/(100 * sample_rate) seconds, so both sample offsets
         # and 10 ms frame edges are exact integers.
-        frame, remainder = np.divmod(np.minimum(time, len(self.vad) * self.sample_rate),
+        frame, remainder = np.divmod(np.clip(time, 0, len(self.vad) * self.sample_rate),
                                      self.sample_rate)
         next_frame = np.minimum(frame + 1, len(self.vad))
         return (self.prefix[frame] * self.sample_rate
                 + (self.prefix[next_frame] - self.prefix[frame]) * remainder[..., None, None])
 
-    def for_cut(self, start_sample, num_samples):
+    def for_cut(self, start_sample, num_samples, first_decision_sample=None, step_samples=None):
         """Return cut-local [N, 2] VAD and [N] VAP in physical channel order."""
         rate = self.sample_rate
-        steps = num_samples * 100 // (4 * rate)
-        decisions = start_sample * 100 + np.arange(1, steps + 1, dtype=np.int64) * (4 * rate)
-        current = self._activity_at(decisions) - self._activity_at(decisions - 4 * rate)
-        vad = np.where(current[..., 1] > 0, IGNORE, current[..., 0] > 2 * rate)
+        step = 4 * rate if step_samples is None else step_samples * 100
+        first = step if first_decision_sample is None else first_decision_sample * 100
+        steps = max(0, 1 + (num_samples * 100 - first) // step)
+        decisions = start_sample * 100 + first + np.arange(steps, dtype=np.int64) * step
+        current = self._activity_at(decisions) - self._activity_at(decisions - step)
+        complete = ((decisions - step >= start_sample * 100)
+                    & (decisions <= self.num_samples * 100))
+        vad = np.where(complete[:, None] & (current[..., 1] == 0),
+                       2 * current[..., 0] > step, IGNORE)
 
         edges = np.asarray(VAP_EDGES)
         future = np.diff(self._activity_at(decisions[:, None] + edges * rate), axis=1)
@@ -153,12 +213,30 @@ class SileroDetector:
 
 
 def annotate_recording(recording, annotation_path, assume_annotated_gaps_silent=False,
-                       detector=None):
+                       detector=None, dataset_format="smoothconv"):
     if sorted(recording.channel_ids) != [0, 1]:
         raise ValueError(f"{recording.id}: expected physical channels 0 and 1")
-    vad = build_vad(read_instances(annotation_path), recording.num_samples,
-                    recording.sampling_rate, assume_annotated_gaps_silent,
-                    detector(recording) if detector is not None else None)
+    with Path(annotation_path).open(encoding="utf-8") as stream:
+        data = json.load(stream, parse_float=Decimal)
+    if dataset_format == "duplexconv":
+        instances = list(duplex_instances(data))
+        vad = duplex_native_vad(data, recording.num_samples, recording.sampling_rate)
+        if vad is None:
+            vad = build_vad(instances, recording.num_samples, recording.sampling_rate,
+                            True, detector(recording) if detector is not None else None)
+        else:
+            # Explicit feedback may be missed by native VAD, while redaction
+            # always takes precedence over any speech evidence.
+            overrides = build_vad(
+                (s for s in instances if s.get("sensitiveRedacted") or
+                 s.get("attributes", {}).get("turn") == "backchannel"),
+                recording.num_samples, recording.sampling_rate, True)
+            vad[overrides == 1] = 1
+            vad[overrides == IGNORE] = IGNORE
+    else:
+        vad = build_vad(read_instances(data, annotation_path), recording.num_samples,
+                        recording.sampling_rate, assume_annotated_gaps_silent,
+                        detector(recording) if detector is not None else None)
     return ActivityLabels(vad, recording.num_samples, recording.sampling_rate)
 
 
@@ -177,12 +255,14 @@ def main():
     parser.add_argument("--annotation", type=Path, required=True)
     parser.add_argument("--wav", type=Path, help="Defaults to the WAV beside the annotation")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--dataset-format", choices=("smoothconv", "duplexconv"),
+                        default="smoothconv")
     add_vad_arguments(parser)
     args = parser.parse_args()
     recording = Recording.from_file(args.wav or args.annotation.with_suffix(".wav"))
     detector = SileroDetector() if args.refine_vad_with_silero else None
     labels = annotate_recording(recording, args.annotation,
-                                args.assume_annotated_gaps_silent, detector)
+                                args.assume_annotated_gaps_silent, detector, args.dataset_format)
     output = {"recording_id": recording.id, "vad_100hz": labels.vad.tolist(),
               **labels.for_cut(0, recording.num_samples)}
     with args.output.open("x", encoding="utf-8") as stream:

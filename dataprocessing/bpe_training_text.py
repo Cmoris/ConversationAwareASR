@@ -2,6 +2,7 @@
 
 import argparse
 from collections import defaultdict
+from contextlib import ExitStack
 import gzip
 import json
 from pathlib import Path
@@ -40,8 +41,11 @@ def main():
     args = parser.parse_args()
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    if args.output.exists():
+        raise FileExistsError(args.output)
     count = 0
-    with args.output.open("x", encoding="utf-8") as output:
+    with ExitStack() as stack:
+        output = None
         for fbank_dir in args.fbank_dir:
             recordings = dyad_recordings(fbank_dir)
             for channel in (0, 1):
@@ -54,10 +58,14 @@ def main():
                         continue
                     text = " ".join(cut["supervisions"][0].get("text", "").split())
                     if text:
+                        if output is None:
+                            output = stack.enter_context(args.output.open("x", encoding="utf-8"))
                         output.write(text + "\n")
                         count += 1
             print(f"{fbank_dir}: {len(recordings)} two-speaker recordings, "
                   f"{count} training utterances so far")
+    if count == 0:
+        parser.error("No eligible two-speaker training transcripts found in the Fbank manifests")
     print(f"Wrote {count} training utterances to {args.output}")
 
 

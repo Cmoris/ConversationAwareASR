@@ -2,16 +2,14 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-export CUDA_VISIBLE_DEVICES="0,1"
-
-# For non-streaming model training:
 python dual_channel_asr_train.py \
-  --world-size 2 \
+  --world-size "${WORLD_SIZE:-1}" \
   --num-epochs 60 \
   --start-epoch 1 \
   --use-fp16 false \
   --exp-dir zipformer_smooth/exp_floor \
   --max-duration 200 \
+  --drop-last false \
   --causal true \
   --smoothconv-fbank-dir dataprocessing/smoothconv_cuts/fbank \
   --lang dataprocessing/bpe \

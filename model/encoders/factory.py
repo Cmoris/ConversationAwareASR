@@ -15,6 +15,19 @@ class EncoderParts(NamedTuple):
 
 def build_encoder(params) -> EncoderParts:
     resolve_encoder_defaults(params)
+    if params.get("strict_streaming"):
+        if (params.encoder_type != "zapformer" or not params.causal
+                or params.get("use_raw_wav") or _ints(params.chunk_size) != (2,)
+                or params.get("sample_rate", 16000) != 16000
+                or any(factor not in (1, 2) for factor in _ints(params.downsampling_factor))):
+            raise ValueError("Strict streaming requires causal 16 kHz Fbank Zapformer, "
+                             "chunk size 2, and stack downsampling factors 1 or 2")
+        if any(context <= 0 or context % 2 for context in _ints(params.left_context_frames)):
+            raise ValueError("Strict streaming requires positive even acoustic left contexts")
+        if ((params.get("use_local_context") and params.interaction_left_context <= 0)
+                or (params.get("use_long_context") and params.long_context_pool > 0
+                    and params.long_context_blocks <= 0)):
+            raise ValueError("Strict streaming requires bounded dialogue history")
     if params.encoder_type == "zapformer":
         return _build_zapformer(params)
     return _build_zipformer(params)

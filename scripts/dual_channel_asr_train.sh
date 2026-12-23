@@ -7,20 +7,26 @@ python dual_channel_asr_train.py \
   --num-epochs 60 \
   --start-epoch 1 \
   --use-fp16 false \
-  --exp-dir zipformer_smooth/exp_floor \
+  --exp-dir zapformer_smooth/exp_floor \
   --max-duration 200 \
   --drop-last false \
   --causal true \
   --smoothconv-fbank-dir dataprocessing/smoothconv_cuts/fbank \
   --lang dataprocessing/bpe \
   --lang-type bpe \
-  --encoder-type zipformer \
+  --encoder-type zapformer \
   --use-raw-wav false \
+  --strict-streaming true \
+  --chunk-size 2 \
+  --left-context-frames 256 \
+  --use-transducer false \
+  --use-ctc true \
   --positional-embedding relative \
-  --num-encoder-layers 2,2,4,5,4,2 \
-  --encoder-dim 192,256,512,768,512,256 \
-  --feedforward-dim 512,768,1536,2048,1536,768 \
-  --encoder-unmasked-dim 192,192,256,320,256,192 \
+  --num-encoder-layers 3,3,3,3 \
+  --downsampling-factor 1,2,2,2 \
+  --base-dim 32 \
+  --query-head-dim 32 \
+  --value-head-dim 32 \
   --use-local-context true \
   --use-long-context true \
   --interaction-layers 4 \
@@ -32,4 +38,5 @@ python dual_channel_asr_train.py \
   --window-hop 10 \
   --window-snap 2 \
   --vad-loss-scale 0.2 \
-  --vap-loss-scale 0.3
+  --vap-loss-scale 0.3 \
+  --boundary-loss-scale 0.2

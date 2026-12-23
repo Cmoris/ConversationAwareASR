@@ -40,6 +40,7 @@ class DualAsrModelWav(DualAsrModelFbank):
         long_context_blocks: int = 150,
         use_local_context: bool = True,
         use_long_context: bool = True,
+        use_boundary: bool = True,
         feature_grad_mult: float = 0.1,
         feature_enc_layers: Optional[List[Tuple[int, int, int]]] = None,
     ):
@@ -63,6 +64,7 @@ class DualAsrModelWav(DualAsrModelFbank):
             long_context_blocks=long_context_blocks,
             use_local_context=use_local_context,
             use_long_context=use_long_context,
+            use_boundary=use_boundary,
         )
         if feature_enc_layers is None:
             feature_enc_layers = [(feature_dim, 10, 5)] + [(feature_dim, 3, 2)] * 4

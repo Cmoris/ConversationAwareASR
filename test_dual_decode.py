@@ -1,8 +1,10 @@
 """CPU checks for checkpoint loading, dual ASR predictions and streaming."""
 import json
+import io
 import tempfile
 import unittest
 import wave
+from contextlib import redirect_stdout
 from pathlib import Path
 
 import torch
@@ -11,7 +13,7 @@ import dual_decode as offline
 import dual_streaming_decode as streaming
 
 
-def small_model(name="zipformer", raw=False, causal=True, position="relative"):
+def small_model(name="zipformer", raw=False, causal=True, position="relative", strict=False):
     extra = (["--encoder-unmasked-dim", "32", "--cnn-module-kernel", "7",
               "--feedforward-dim", "128"] if name == "zipformer" else
              ["--base-dim", "8", "--conv-params", "7", "--feedforward-multiple", "2"])
@@ -22,6 +24,7 @@ def small_model(name="zipformer", raw=False, causal=True, position="relative"):
         "--decoder-dim", "64", "--joiner-dim", "64", "--causal", str(causal),
         "--chunk-size", "16", "--left-context-frames", "32",
         "--positional-embedding", position, *extra,
+        *(["--strict-streaming", "true", "--chunk-size", "2"] if strict else []),
     ])))
     p.update(feature_dim=80, feature_grad_mult=0.1, blank_id=0, vocab_size=5000, lang_type="bpe", lang=Path("dataprocessing/bpe"),
              use_raw_wav=raw, feature_enc_layers=[(8, 10, 5)] + [(8, 3, 2)] * 4 + [(8, 2, 2)] * 2)
@@ -60,29 +63,36 @@ class TestDualDecode(unittest.TestCase):
             with wave.open(str(wav), "wb") as f:
                 f.setparams((2, 2, 16000, 0, "NONE", "NONE"))
                 f.writeframes(torch.randint(-9000, 9000, (16100, 2), dtype=torch.int16).numpy().tobytes())
-            for name, raw, causal, method in [
-                ("zipformer", False, True, "greedy_search"),
-                ("zapformer", True, True, "ctc"),
-                ("zipformer", False, False, "modified_beam_search"),
+            for name, raw, causal, method, strict in [
+                ("zipformer", False, True, "greedy_search", False),
+                ("zapformer", True, True, "ctc", False),
+                ("zipformer", False, False, "modified_beam_search", False),
+                ("zapformer", False, True, "ctc", True),
             ]:
-                model, params = small_model(name, raw, causal)
+                model, params = small_model(name, raw, causal, strict=strict)
                 torch.save(dict(params, model=model.state_dict()), root / "epoch-1.pt")
                 argv = ["--wav", str(wav), "--device", "cpu", "--exp-dir", tmp,
                         "--decoding-method", method,
                         "--output-dir", tmp]
-                offline.run(offline.get_parser().parse_args(argv))
+                with redirect_stdout(io.StringIO()):
+                    offline.run(offline.get_parser().parse_args(argv))
                 output = root / "predictions.jsonl"
                 final = json.loads(output.read_text(encoding="utf8"))
                 self.assertEqual(len(final["lanes"]), 2)
                 self.assertEqual(set(final["lanes"][0]), {"text", "plain_text", "turns"})
-                offline.run(streaming.get_parser().parse_args(argv), streaming.decode_batch, "streaming")
+                with redirect_stdout(io.StringIO()):
+                    offline.run(streaming.get_parser().parse_args(argv), streaming.decode_batch, "streaming")
                 results = [json.loads(line) for line in output.read_text(encoding="utf8").splitlines()]
                 self.assertTrue(results[-1]["final"])
                 self.assertGreater(len(results), 1)
                 self.assertFalse(any(r["final"] for r in results[:-1]))
-                if raw or not causal:
+                if raw or not causal or strict:
                     for got, want in zip(results[-1]["lanes"], final["lanes"]):
                         self.assertEqual(got["text"], want["text"])
+                if strict:
+                    self.assertTrue(all(row["stream_mode"] == "strict" for row in results))
+                    self.assertTrue(all(row["lanes_are_deltas"] for row in results[:-1]))
+                    self.assertEqual(results[-1]["input_samples"], 16100)
 
     def test_cer(self):
         self.assertEqual(offline.edit_distance(["a", "b", "c"], ["b", "z"]), 2)

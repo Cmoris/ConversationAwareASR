@@ -41,6 +41,21 @@ class CrossChannelLayer(nn.Module):
             self.query_norm(own), kv, kv, attn_mask=mask, need_weights=False)[0])
         return own + self.dropout(self.ff(self.ff_norm(own)))
 
+    def stream(self, current, history, batch, left):
+        inputs = torch.cat((history, current), dim=1)
+        offset = history.size(1)
+        keys = torch.arange(inputs.size(1), device=inputs.device)
+        query = keys[offset:, None]
+        mask = (keys > query) | (keys < query - left)
+        norm = self.self_norm(inputs)
+        current = current + self.self_attn(
+            norm[:, offset:], norm, norm, attn_mask=mask, need_weights=False)[0]
+        partner = inputs.unflatten(0, (batch, 2)).flip(1).flatten(0, 1)
+        kv = self.partner_norm(partner)
+        current = current + self.cross_attn(
+            self.query_norm(current), kv, kv, attn_mask=mask, need_weights=False)[0]
+        return current + self.ff(self.ff_norm(current)), inputs[:, -left:].contiguous()
+
 
 class CrossChannelInteraction(nn.Module):
     """Causal two-lane interaction, (B, 2, U, C) -> (B, 2, U, C).
@@ -72,6 +87,21 @@ class CrossChannelInteraction(nn.Module):
             partner = own.unflatten(0, (batch, 2)).flip(1).flatten(0, 1)
             own = layer(own, partner, mask)
         return own.unflatten(0, (batch, 2))
+
+    def stream(self, lanes, state):
+        if not self.layers:
+            return lanes, []
+        if self.left_context <= 0:
+            raise ValueError("Incremental interaction requires a positive left context")
+        batch = lanes.size(0)
+        current = lanes.flatten(0, 1)
+        if state is None:
+            state = [current[:, :0]] * len(self.layers)
+        next_state = []
+        for layer, history in zip(self.layers, state):
+            current, history = layer.stream(current, history, batch, self.left_context)
+            next_state.append(history)
+        return current.unflatten(0, (batch, 2)), next_state
 
 
 class LongContextBranch(nn.Module):
@@ -131,6 +161,42 @@ class LongContextBranch(nn.Module):
         update = self.dropout(self.ff(self.ff_norm(query))) * has_key[None, :, None].to(out.dtype)
         return (query + update).unflatten(0, (batch, 2))
 
+    def stream(self, lanes, state):
+        if self.history_blocks <= 0:
+            raise ValueError("Incremental long context requires a positive block limit")
+        batch, _, frames, _ = lanes.shape
+        if state is None:
+            state = (lanes[:, :, :0], lanes[:, :, :0])
+        partial, history = state
+        inputs = torch.cat((partial, lanes), dim=2)
+        complete = inputs.size(2) // self.pool
+        consumed = complete * self.pool
+        tail = inputs[:, :, consumed:].contiguous()
+        if complete:
+            projected = self.block_proj(inputs[:, :, :consumed].unflatten(
+                2, (complete, self.pool)).mean(dim=3))
+            blocks = torch.cat((history, projected), dim=2)
+        else:
+            blocks = history
+        if not blocks.size(2):
+            return lanes, (tail, blocks)
+        done = history.size(2) + (partial.size(2) + 1 + torch.arange(
+            frames, device=lanes.device)[:, None]) // self.pool
+        indices = torch.arange(blocks.size(2), device=lanes.device)[None, :]
+        allowed = (indices < done) & (indices >= done - self.history_blocks)
+        has_key = allowed.any(dim=1)
+        allowed[:, 0] |= ~has_key
+        keys = torch.cat((blocks + self.role[0], blocks.flip(1) + self.role[1]),
+                         dim=2).flatten(0, 1)
+        query = lanes.flatten(0, 1)
+        out = self.attn(self.query_norm(query), keys, keys,
+                        attn_mask=~allowed.repeat(1, 2), need_weights=False)[0]
+        gate = has_key[None, :, None].to(out.dtype)
+        query = query + out * gate
+        result = query + self.ff(self.ff_norm(query)) * gate
+        return result.unflatten(0, (batch, 2)), (
+            tail, blocks[:, :, -self.history_blocks:].contiguous())
+
 
 class DualAsrModelFbank(nn.Module):
     def __init__(
@@ -154,6 +220,7 @@ class DualAsrModelFbank(nn.Module):
         long_context_blocks: int = 150,
         use_local_context: bool = True,
         use_long_context: bool = True,
+        use_boundary: bool = True,
     ):
         """Two-lane streaming ASR with causal cross-channel interaction.
 
@@ -269,6 +336,7 @@ class DualAsrModelFbank(nn.Module):
             )
 
         self.vad_head = head(encoder_dim, 1)
+        self.boundary_head = head(encoder_dim, 1) if use_boundary else None
         # VAP reads both lanes in physical order; swap the label nibbles
         # together with the channels.
         self.vap_head = head(2 * encoder_dim, VAP_CLASSES)
@@ -519,12 +587,28 @@ class DualAsrModelFbank(nn.Module):
             z = self.long_context(z)
         z = self.interaction_norm(z)
         z = z.masked_fill(padding[:, None, :, None], 0.0)
-        return {
+        return self.dialogue_heads(z, lengths)
+
+    def dialogue_heads(self, z, lengths):
+        result = {
             "encoder_out": z,
             "lengths": lengths,
             "vad_logits": self.vad_head(z).squeeze(-1),
             "vap_logits": self.vap_head(torch.cat([z[:, 0], z[:, 1]], dim=-1)),
         }
+        if self.boundary_head is not None:
+            result["boundary_logits"] = self.boundary_head(z).squeeze(-1)
+        return result
+
+    def stream_dialogue(self, lanes, state=None):
+        if self.training:
+            raise RuntimeError("Streaming requires evaluation mode")
+        local, long = state if state is not None else (None, None)
+        z, local = self.interaction.stream(lanes, local)
+        if self.long_context is not None:
+            z, long = self.long_context.stream(z, long)
+        lengths = lanes.new_full((lanes.size(0),), lanes.size(2), dtype=torch.long)
+        return self.dialogue_heads(self.interaction_norm(z), lengths), (local, long)
 
     def encode_for_inference(self, x, x_lens) -> dict:
         """(B, 2, T, F) inputs -> outputs of :meth:`forward_dialogue`."""
@@ -557,6 +641,8 @@ class DualAsrModelFbank(nn.Module):
         encoder_aux_loss_scale: float = 0.0,
         vad_labels: Optional[torch.Tensor] = None,
         vap_labels: Optional[torch.Tensor] = None,
+        boundary_labels: Optional[torch.Tensor] = None,
+        boundary_pos_weight: float = 5.0,
     ) -> dict:
         """
         Args:
@@ -616,15 +702,21 @@ class DualAsrModelFbank(nn.Module):
                 return labels.masked_fill(~valid, -100)
             return labels.masked_fill(~valid[:, 0], -100)
 
-        def bce(logits, labels):
+        def bce(logits, labels, pos_weight=None):
             if labels is None or not (labels != -100).any():
                 return logits.sum() * 0.0
             keep = labels != -100
             return F.binary_cross_entropy_with_logits(
-                logits[keep].float(), labels[keep].float(), reduction="mean")
+                logits[keep].float(), labels[keep].float(),
+                pos_weight=pos_weight, reduction="mean")
 
         vad_labels, vap_labels = map(masked, (vad_labels, vap_labels))
         vad_loss = bce(out["vad_logits"], vad_labels)
+        boundary_loss = encoder_out.sum() * 0.0
+        if self.boundary_head is not None:
+            boundary_loss = bce(out["boundary_logits"], masked(
+                None if boundary_labels is None else boundary_labels.to(device)),
+                encoder_out.new_tensor(boundary_pos_weight, dtype=torch.float32))
         vap_loss = out["vap_logits"].sum() * 0.0
         if vap_labels is not None and (vap_labels != -100).any():
             vap_loss = F.cross_entropy(out["vap_logits"].float().flatten(0, 1),
@@ -712,6 +804,7 @@ class DualAsrModelFbank(nn.Module):
             "attention_decoder_loss": attention_decoder_loss,
             "cr_loss": cr_loss,
             "vad_loss": vad_loss,
+            "boundary_loss": boundary_loss,
             "vap_loss": vap_loss,
             "asr_count": asr_count,
             "encoder_frames": encoder_frames,

@@ -191,6 +191,12 @@ def add_model_arguments(parser: argparse.ArgumentParser):
                         help="Long-context history in blocks (150 = 30 s at 5 Hz).")
     parser.add_argument("--vad-loss-scale", type=float, default=0.2)
     parser.add_argument("--vap-loss-scale", type=float, default=0.3)
+    parser.add_argument("--use-boundary", type=str2bool, default=True)
+    parser.add_argument("--boundary-loss-scale", type=float, default=0.2)
+    parser.add_argument("--boundary-pos-weight", type=float, default=5.0)
+    parser.add_argument("--boundary-delay-ms", type=float, default=0.0)
+    parser.add_argument("--strict-streaming", type=str2bool, default=False,
+                        help="Zero acoustic lookahead on the 40 ms output grid")
 
 
 def get_parser():
@@ -537,6 +543,7 @@ def get_model(params: AttributeDict) -> nn.Module:
         long_context_blocks=params.long_context_blocks,
         use_local_context=params.use_local_context,
         use_long_context=params.use_long_context,
+        use_boundary=params.get("use_boundary", True),
     )
 
 
@@ -724,6 +731,8 @@ def compute_loss(
             encoder_aux_loss_scale=aux_scale,
             vad_labels=batch.get("vad_labels"),
             vap_labels=batch.get("vap_labels"),
+            boundary_labels=batch.get("boundary_labels"),
+            boundary_pos_weight=params.get("boundary_pos_weight", 5.0),
         )
         simple_loss = outputs["simple_loss"]
         pruned_loss = outputs["pruned_loss"]
@@ -734,6 +743,7 @@ def compute_loss(
         loss = features.size(0) * (
             params.vad_loss_scale * outputs["vad_loss"]
             + params.vap_loss_scale * outputs["vap_loss"]
+            + params.get("boundary_loss_scale", 0.2) * outputs["boundary_loss"]
         )
 
         if params.use_transducer:
@@ -771,7 +781,7 @@ def compute_loss(
     if params.use_ctc:
         info["ctc_loss"] = ctc_loss.detach().cpu().item()
 
-    for name in ("vad_loss", "vap_loss"):
+    for name in ("vad_loss", "vap_loss", "boundary_loss"):
         info[name] = outputs[name].detach().item() * features.size(0)
     info["asr_count"] = outputs["asr_count"]
     return loss, info
@@ -1334,6 +1344,8 @@ def main():
         parser.error("--smoothconv-fbank-dir is required")
     if args.lang is None:
         parser.error("--lang is required")
+    if args.boundary_loss_scale < 0 or args.boundary_pos_weight <= 0 or args.boundary_delay_ms < 0:
+        parser.error("Boundary loss scale and delay must be nonnegative, and positive weight must be positive")
     if args.on_the_fly_feats or args.use_pretrained:
         parser.error("On-the-fly Fbanks and pretrained encoders are unsupported")
     frontend = "linear" if args.use_raw_wav else "conv"

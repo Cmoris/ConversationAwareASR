@@ -281,15 +281,16 @@ ASR 和 VAD 任务头逐轨计算，VAP 任务头按物理轨顺序拼接表示�
 
 ```text
 L = w_simple × L_simple_RNNT + w_pruned × L_pruned_RNNT + w_ctc × L_CTC
-  + B × (w_vad × L_VAD + w_vap × L_VAP)
+  + B × (w_boundary × L_Boundary + w_vad × L_VAD + w_vap × L_VAP)
 ```
 
-`B` 是批次内的窗口数。VAD 和 VAP 在有效帧上求均值后乘以 `B`，默认 `--vad-loss-scale 0.2`、`--vap-loss-scale 0.3`。
+`B` 是批次内的窗口数。边界、VAD 和 VAP 在有效帧上求均值后乘以 `B`，默认权重依次为 0.2、0.2 和 0.3。边界标签从现有片段结束时间在线生成，无需重建清单或 Fbank。结束点加 `--boundary-delay-ms` 后落到第一个可用的编码器帧，窗外、未知区间和同轨同帧碰撞使用忽略掩码。
 
 | 任务 | 控制参数 | 默认行为 |
 |---|---|---|
 | RNN-T | `--use-transducer true` | 前 2,000 步 simple 权重从 1 降至 0.5，pruned 权重从 0.1 升至 1 |
 | CTC | `--use-ctc true` | 默认关闭。联合训练权重 0.2。若同时指定 `--use-transducer false`，CTC 权重为 1 |
+| 边界 | `--use-boundary true`、`--boundary-loss-scale 0.2`、`--boundary-pos-weight 5` | 逐轨加权 BCE，默认确认延迟为 0 ms |
 | 窗口 | `--window-duration 20`、`--window-hop 10`、`--window-snap 2` | 见[双人筛选与滑窗](#3-双人筛选与滑窗) |
 | Zapformer 内部辅助梯度 | `--aux-loss-scale 0.05` | 在反向传播中注入，超过 2,000 步后倍率降至原来的四分之一 |
 
@@ -313,22 +314,23 @@ python dual_decode.py --exp-dir zipformer/exp --epoch 30 --avg 5 --split test
 # 单段双声道文件，将物理通道 1 排在输入首位
 python dual_decode.py --checkpoint zipformer/exp/best-valid-loss.pt --wav example.wav
 
-# 因果 Fbank 模型，缓存分块推理
-python dual_streaming_decode.py --exp-dir exp/zip_causal --split test `
-  --stream-mode cached --chunk-size 32 --left-context-frames 256
+# 方案 C，按完整会话增量确认事件
+python dual_streaming_decode.py --exp-dir zapformer_smooth/exp_floor --split test --decoding-method ctc
 ```
 
 RNN-T 支持 `greedy_search` 和 `modified_beam_search`，训练过 CTC 头时也可用 `--decoding-method ctc`。两轨分别解码，`lanes` 按物理通道给出每轨带标记的转写，并拆出去掉标记的文本和标记序列。
 
-数据集解码按窗口进行：`--window-duration` 和 `--window-snap` 默认取检查点中的训练值，`--window-hop` 默认等于窗口长度（不重叠）。Fbank 路径默认读取检查点中保存的值，可通过 `--smoothconv-fbank-dir` 覆盖，VAD 清单目录可用 `--activity-manifest-dir` 指定。单文件模式将整段作为一个输入，过长的录音建议先切成与训练相近的长度。更换数据集时要核对词表是否与检查点一致。
+离线解码按窗口进行。流式解码默认连续回放每条完整录音，`--no-continuous` 可改用窗口。Fbank 路径默认读取检查点中的配置，可通过 `--smoothconv-fbank-dir` 覆盖，VAD 清单目录可用 `--activity-manifest-dir` 指定。
 
-流式脚本按输入前缀模拟数据到达。`auto` 对因果 Fbank 模型复用前端和 Encoder 缓存，对 WAV 或非因果模型重算当前前缀。默认前端约 50 帧/秒，32 帧约为 640 毫秒，算法还有前端上下文和计算开销。缓存模式要求正的 chunk 和左上下文，后者须是 chunk 的整数倍，chunk 还须能被 2 和各 Encoder stack 的下采样因子整除。跨轨交互本身是因果的，但每次输出都会在累积的 Encoder 历史上重算交互并重新解码 ASR，因此中间转写可以修订。只需要最终结果时加 `--final-only`。
+方案 C 的训练脚本使用严格因果的 Fbank Zapformer 和 CTC。每次声学更新消耗两个 50 Hz 帧，整个声学块在同一个 40 ms 决策点结束。单文件模式以 80 ms 读取 16 kHz 双轨 WAV，首个模型决策的声学观察点为 117.5 ms。前端、声学编码器、两级跨轨交互和 CTC 折叠按会话保留状态。现有非因果、原始波形和 Beam 解码可继续用于转写预览。旧检查点若没有边界头，需要训练带边界头的新检查点以确认事件。
+
+流式结果的 `events` 只包含本次确认的事件。事件含 `speaker`、`turn_state`、`end_ms`、`floor_holder` 和 `asr_delta`。`tag_frame_ms` 是标记的编码器帧时刻，`tag_emitted_ms` 是标记所在的包可用时刻，`emitted_ms` 是确认事件的输出时刻，三者共用音频时钟。按声学结束点归约，附和只发事件，实质发言才提交正文。用 `--boundary-threshold` 和 `--turn-match-ms` 调边界阈值和配对窗口，默认分别为 0.5 和 200 ms。`--final-only` 在最后一行汇总已确认事件。
 
 默认结果位于检查点所在目录的 `offline/` 或 `streaming/` 子目录。也可用 `--output-dir` 指定独立路径。
 
 | 文件 | 如何读取 |
 |---|---|
-| `predictions.jsonl` | 每行含 `id`（窗口 ID）、`lanes` 和 `final`。每轨含 `text`（带标记）、`plain_text`（去掉话轮标记）、`turns`（标记名序列）；数据集解码另含 `reference`，该轨 ASR 被屏蔽时为 null。流式统计只使用 `final=true` |
+| `predictions.jsonl` | 每行含 `id`、`lanes` 和 `final`。每轨含带标记转写、纯文字和标记序列。严格流式的中间行以 `lanes_are_deltas` 标记本包新增的逐轨转写，末行提供完整逐轨转写。数据集解码的末行提供参考文本。支持事件的流式路径还提供 `events` 和 `asr_delta` |
 | `metrics.json` | `windows`、`lanes_scored`；`cer_percent` 在去掉话轮标记的文本上计算，`I`/`D`/`S` 分别为插入、删除、替换字符数；`tag_error_percent` 为标记序列的编辑距离除以参考标记数。无参考时对应指标为 null |
 
 **中文评估注意事项**。CER 按字符逐一计分，并忽略普通空格和全角空格；`<pause>` 不算话轮标记，会按字符计入 CER；标点与其他字符保留。若需要统一标点、数字或特殊标签，请在计算前对参考文本和预测文本进行相同的规范化。

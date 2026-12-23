@@ -101,6 +101,8 @@ def load_model(args):
         weights = average_checkpoints(
             [args.exp_dir / f"epoch-{args.epoch - i}.pt" for i in range(args.avg)]
         )
+    # Legacy models have no calibrated boundary head.
+    params.use_boundary = any(name.startswith("boundary_head.") for name in weights)
     # Training may sample several sizes. Inference must use one deterministic size.
     for key, fallback in (("chunk_size", 32), ("left_context_frames", 256)):
         value = getattr(args, key)
@@ -161,7 +163,8 @@ def batches(args, params):
     snap = args.window_snap if args.window_snap is not None else params.get("window_snap", 2.0)
     cuts, partners = load_smoothconv_windows(
         root, args.split, Path(vad_dir) / f"vad_{args.split}.jsonl.gz", None,
-        window, args.window_hop or window, snap)
+        window, args.window_hop or window, snap,
+        whole_recordings=getattr(args, "continuous", False))
     if args.limit:
         cuts = cuts.subset(first=min(args.limit, len(cuts)))
     dataset = SmoothConvWindowDataset(
@@ -294,7 +297,8 @@ def run(args, decoder=decode_batch, mode="offline"):
     total = lanes_scored = reference_chars = character_errors = insertions = deletions = substitutions = 0
     reference_tags = tag_errors = 0
     with (out / "predictions.jsonl").open("w", encoding="utf8") as f:
-        for batch in batches(args, params):
+        batch_source = getattr(args, "batch_source", batches)
+        for batch in batch_source(args, params):
             for i, result in decoder(model, sp, params, args, batch):
                 result["id"] = batch["ids"][i]
                 if result["final"]:

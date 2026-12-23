@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-DATA_DIR=/ctd/Works/m-wu/Datasets/DuplexConv
+DATA_DIR=${DATA_DIR:-/ctd/Works/m-wu/Datasets/DuplexConv}
 CUTS_DIR=dataprocessing/duplexconv_cuts
 LANG_DIR=dataprocessing/shared_bpe
 SMOOTHCONV_CUTS_DIR=dataprocessing/smoothconv_cuts

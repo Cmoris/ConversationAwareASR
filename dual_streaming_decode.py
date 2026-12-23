@@ -1,17 +1,13 @@
-"""Chunked two-lane ASR decoding with turn tags. Partial hypotheses may be revised.
-
-Causal Fbank encoders reuse their caches, running both channels as a batch of
-two. The causal cross-channel interaction and the ASR hypotheses are
-recomputed over the accumulated encoder history for every emitted prefix. For
-waveform group normalization or non-causal checkpoints, replay the observed
-prefix without future samples. This script simulates arrivals from cuts/files.
-"""
+"""Stream paired ASR and confirmed Turn events from recordings or a stereo WAV."""
 
 import logging
+from argparse import BooleanOptionalAction
 
 import torch
 
 import dual_decode as offline
+from dual_channel_asr_train import activity_frame_timing
+from model.dual_stream import StreamRecognition, StrictStreamingSession
 
 
 def get_parser():
@@ -19,11 +15,16 @@ def get_parser():
     parser.description = __doc__
     parser.add_argument("--stream-mode", choices=["auto", "cached", "prefix"], default="auto")
     parser.add_argument("--final-only", action="store_true", help="Skip intermediate predictions")
+    parser.add_argument("--continuous", action=BooleanOptionalAction, default=True,
+                        help="Replay complete recordings from a dataset split")
+    parser.add_argument("--turn-match-ms", type=int, default=200)
+    parser.add_argument("--boundary-threshold", type=float, default=0.5)
+    parser.set_defaults(batch_source=batches)
     return parser
 
 
-def cached_states(model, x, params):
-    """Yield (consumed Fbank frames, final, accumulated lanes (1, 2, U, C)).
+def encoder_chunks(model, x, params):
+    """Yield (consumed Fbank frames, final, new lanes (1, 2, U, C)).
 
     x is (1, 2, T, F); the two channels are streamed as a batch of two.
     """
@@ -47,7 +48,6 @@ def cached_states(model, x, params):
     # ahead three projected frames for the ConvNeXt depthwise convolution.
     total = (max(9, n) - 7) // 2
     window = 2 * chunk + (7 if zap else 13)
-    history = []
     for offset in range(0, total, chunk):
         start = 2 * offset
         end = min(start + window, n)
@@ -72,13 +72,110 @@ def cached_states(model, x, params):
             embedded.transpose(0, 1), torch.tensor([valid, valid], device=device),
             states, mask, position_offset=offset,
         )
-        history.append(out[:int(lengths[0])].transpose(0, 1))
-        # Zipformer lookahead can reach EOF just before a final short chunk.
-        if end < n or final:
-            yield n if final else end, final, torch.cat(history, dim=1).unsqueeze(0)
+        yield n if final else end, final, out[:int(lengths[0])].transpose(0, 1).unsqueeze(0)
+
+
+def cached_states(model, x, params):
+    """Accumulated encoder output for the legacy beam preview and cache tests."""
+    history = []
+    for end, final, lanes in encoder_chunks(model, x, params):
+        history.append(lanes)
+        if end < x.size(2) or final:
+            yield end, final, torch.cat(history, dim=2)
+
+
+def batches(args, params):
+    if args.wav and params.get("strict_streaming"):
+        yield {"audio_path": args.wav, "ids": [args.wav.stem]}
+    else:
+        yield from offline.batches(args, params)
+
+
+def event_options(args, params):
+    return dict(match_ms=args.turn_match_ms, threshold=args.boundary_threshold,
+                boundary_delay_ms=params.get("boundary_delay_ms", 0))
+
+
+def packet_results(packets, tokenizer, final_only, partial_deltas=False):
+    transcripts = [[], []]
+    pending = []
+    for packet in packets:
+        token_deltas = packet.pop("token_deltas")
+        for history, tokens in zip(transcripts, token_deltas):
+            history.extend(tokens)
+        if final_only:
+            pending.extend(packet["events"])
+            if not packet["final"]:
+                continue
+            packet["events"] = pending
+            packet["asr_delta"] = "".join(event["asr_delta"] for event in pending)
+        delta = partial_deltas and not packet["final"]
+        lanes = []
+        for text in tokenizer.decode(token_deltas if delta else transcripts):
+            plain, turns = offline.split_tags(text)
+            lanes.append(dict(text=text, plain_text=plain, turns=turns))
+        if delta:
+            packet["lanes_are_deltas"] = True
+        yield dict(packet, lanes=lanes)
+
+
+def strict_packets(model, sp, params, args, batch, index):
+    session = StrictStreamingSession(
+        model, sp, params, args.decoding_method, **event_options(args, params))
+    if "audio_path" in batch:
+        import soundfile as sf
+
+        with sf.SoundFile(batch["audio_path"]) as stream:
+            if stream.samplerate != 16000 or stream.channels != 2:
+                raise ValueError("Strict WAV decoding requires 16 kHz stereo input")
+            begin = 0
+            while begin < stream.frames:
+                samples = stream.read(1280, dtype="float32", always_2d=True).T
+                end = begin + samples.shape[1]
+                result = session.push_audio(samples, final=end == stream.frames, start_sample=begin)
+                yield dict(result, input_samples=end, stream_mode="strict")
+                begin = end
+            if not stream.frames:
+                yield dict(session.push_audio(torch.empty(2, 0), final=True),
+                           input_samples=0, stream_mode="strict")
+        return
+    n = int(batch["input_lens"][index])
+    duration = int(batch.get("duration_ms", [n * 10] * (index + 1))[index])
+    x = batch["inputs"][index, :, :n]
+    start = 0
+    for clock in range(80, duration + 80, 80):
+        final = clock >= duration
+        end = n if final else max(start, min(n, (clock * 2 - 15) // 20))
+        result = session.push_features(x[:, start:end], min(clock, duration), final=final)
+        yield dict(result, input_frames=end, stream_mode="strict")
+        start = end
+
+
+def cached_packets(model, sp, params, args, x):
+    recognizer = StreamRecognition(
+        model, sp, args.decoding_method, params.blank_id,
+        1000 * activity_frame_timing(params)[0], event_options(args, params))
+    tokens = [[], []]
+    for end, final, lanes in encoder_chunks(model, x, params):
+        now = round(end * 10 + 7.5)
+        for pending, emitted in zip(tokens, recognizer.advance(lanes, now)):
+            pending.extend(emitted)
+        if end == x.size(2) and not final:
+            continue
+        yield dict(recognizer.commit(now, final), final=final, emitted_ms=now,
+                   input_frames=end, stream_mode="cached", token_deltas=tokens)
+        tokens = [[], []]
 
 
 def decode_batch(model, sp, params, args, batch):
+    if params.get("strict_streaming"):
+        if args.stream_mode == "prefix" or args.decoding_method == "modified_beam_search":
+            raise ValueError("Strict streaming uses incremental CTC or RNN-T greedy decoding")
+        for i in range(len(batch["ids"])):
+            packets = strict_packets(model, sp, params, args, batch, i)
+            for result in packet_results(packets, sp, args.final_only, partial_deltas=True):
+                yield i, result
+        return
     cached = params.causal and not params.use_raw_wav
     if args.stream_mode == "cached" and not cached:
         raise ValueError("Cached mode requires a causal Fbank checkpoint. Use --stream-mode prefix.")
@@ -94,7 +191,11 @@ def decode_batch(model, sp, params, args, batch):
 
     for i, n in enumerate(batch["input_lens"].tolist()):
         x = batch["inputs"][i:i + 1, :, :n].to(args.device)
-        if cached:
+        if cached and args.decoding_method != "modified_beam_search":
+            for result in packet_results(cached_packets(model, sp, params, args, x),
+                                         sp, args.final_only):
+                yield i, result
+        elif cached:
             for end, final, history in cached_states(model, x, params):
                 if args.final_only and not final:
                     continue

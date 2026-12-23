@@ -5,15 +5,14 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 export CUDA_VISIBLE_DEVICES="0"
 
 python dual_streaming_decode.py \
-  --exp-dir zipformer_duplex/exp_selector \
-  --checkpoint zipformer_duplex/exp_selector/best-valid-loss.pt \
+  --exp-dir zapformer_smooth/exp_floor \
+  --checkpoint zapformer_smooth/exp_floor/best-valid-loss.pt \
   --use-averaged-model false \
-  --smoothconv-fbank-dir dataprocessing/duplexconv_cuts/fbank \
+  --smoothconv-fbank-dir dataprocessing/smoothconv_cuts/fbank \
   --split test \
   --max-duration 60 \
-  --decoding-method greedy_search \
-  --beam 4 \
-  --chunk-size 32 \
+  --decoding-method ctc \
+  --chunk-size 2 \
   --left-context-frames 256 \
   --stream-mode auto \
-  --output-dir zipformer_duplex/exp_selector/streaming_decode
+  --output-dir zapformer_smooth/exp_floor/streaming_decode

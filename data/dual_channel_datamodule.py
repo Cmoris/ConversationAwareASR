@@ -90,8 +90,33 @@ def lane_window_target(pieces, start, end, unexplained):
     return "".join(texts), valid
 
 
+def boundary_targets(segments, unknown, start, end, rate, first, step, delay_ms):
+    """Label the first available encoder frame at or after each segment end."""
+    decisions = np.arange(start + first, end + 1, step)
+    lo = np.maximum(start * 100 // rate, (decisions - step) * 100 // rate)
+    hi = (decisions * 100 + rate - 1) // rate
+    target = np.where(unknown[hi] == unknown[lo], 0.0, IGNORE)
+    assigned = set()
+    delay = round(delay_ms * rate / 1000)
+    for _, finish, supervised in segments:
+        finish = round(finish * rate)
+        if not start < finish <= end:
+            continue
+        index = int(np.searchsorted(decisions, finish + delay))
+        if index == len(decisions):
+            continue
+        if index in assigned or not supervised:
+            target[index] = IGNORE
+        assigned.add(index)
+        if target[index] != IGNORE:
+            target[index] = 1.0
+    return target.tolist()
+
+
 def load_smoothconv_windows(feature_dir: Path, split: str, vad_path: Path, frame_timing,
-                            window: float, hop: float, tolerance: float) -> Tuple[CutSet, CutSet]:
+                            window: float, hop: float, tolerance: float,
+                            boundary_delay_ms: float = 0.0,
+                            whole_recordings: bool = False) -> Tuple[CutSet, CutSet]:
     """Cut two-speaker recordings into aligned windows with per-lane targets and labels.
 
     Only recordings with one distinct labelled speaker per physical channel are used.
@@ -143,20 +168,24 @@ def load_smoothconv_windows(feature_dir: Path, split: str, vad_path: Path, frame
         full_frames = num_samples * 100 // rate
         duration = pair[0].duration
 
-        pieces, unexplained, busy = [], [], []
+        pieces, unexplained, busy, boundaries, boundary_unknown = [], [], [], [], []
         for channel, cut in enumerate(pair):
             lane = []
+            segment_ends = []
             covered = np.zeros(len(vad), dtype=bool)
             for supervision in cut.supervisions:
                 covered[math.floor(supervision.start * 100):math.ceil(supervision.end * 100)] = True
                 piece = lane_piece(supervision.text or "", supervision.custom.get("turn"),
                                    supervision.custom.get("asr_valid", False))
+                segment_ends.append((supervision.start, supervision.end, piece is not None))
                 if piece is not None:
                     lane.append((supervision.start, supervision.end, piece))
                     busy.append((supervision.start, supervision.end))
             lane.sort(key=lambda p: (p[1], p[0]))
             pieces.append(lane)
+            boundaries.append(segment_ends)
             unknown = (vad[:, channel] == IGNORE) & ~covered
+            boundary_unknown.append(np.concatenate(([0], np.cumsum(unknown))))
             unknown[full_frames:] = False
             # Redacted or unannotated speech is busy too.
             edges = np.flatnonzero(np.diff(np.concatenate(([0], unknown.astype(np.int8), [0]))))
@@ -165,19 +194,26 @@ def load_smoothconv_windows(feature_dir: Path, split: str, vad_path: Path, frame
         busy = merge_intervals(busy)
 
         labels = ActivityLabels(vad, num_samples, rate) if frame_timing else None
-        for start, end in window_spans(duration, busy, window, hop, tolerance):
+        spans = [(0.0, duration)] if whole_recordings else window_spans(
+            duration, busy, window, hop, tolerance)
+        for start, end in spans:
             texts, valids = zip(*(lane_window_target(pieces[c], start, end, unexplained[c])
                                   for c in (0, 1)))
             custom = {"lane_text": list(texts), "asr_valid": list(valids)}
             if labels is not None:
                 first_sample = round(start * rate)
+                end_sample = round(end * rate)
+                first = round(frame_timing[0] * rate)
+                step = round(frame_timing[1] * rate)
                 custom.update(labels.for_cut(
-                    first_sample, round(end * rate) - first_sample,
-                    round(frame_timing[0] * rate), round(frame_timing[1] * rate)))
-            window_id = f"{rec_id}/{start:.2f}-{end:.2f}"
+                    first_sample, end_sample - first_sample, first, step))
+                custom["boundary_labels"] = list(zip(*(boundary_targets(
+                    boundaries[c], boundary_unknown[c], first_sample, end_sample,
+                    rate, first, step, boundary_delay_ms) for c in (0, 1))))
+            window_id = rec_id if whole_recordings else f"{rec_id}/{start:.2f}-{end:.2f}"
             for channel, cut in enumerate(pair):
-                piece = cut.truncate(offset=start, duration=end - start,
-                                     keep_excessive_supervisions=False)
+                piece = cut if whole_recordings else cut.truncate(
+                    offset=start, duration=end - start, keep_excessive_supervisions=False)
                 windows[channel].append(fastcopy(
                     piece, id=window_id, custom=custom if channel == 0 else None))
                 masked[channel] += not valids[channel]
@@ -243,6 +279,7 @@ class SmoothConvWindowDataset:
             "inputs": torch.stack((ch0, ch1), dim=1),
             "input_lens": lengths,
             "ids": [cut.id for cut in cuts],
+            "duration_ms": [round(cut.duration * 1000) for cut in cuts],
             "lane_text": [text for meta in metadata for text in meta["lane_text"]],
             "asr_valid": torch.tensor([meta["asr_valid"] for meta in metadata], dtype=torch.bool),
         }
@@ -257,6 +294,12 @@ class SmoothConvWindowDataset:
                 vad, batch_first=True, padding_value=IGNORE).transpose(1, 2)
             batch["vap_labels"] = torch.nn.utils.rnn.pad_sequence(
                 vap, batch_first=True, padding_value=IGNORE)
+        if any("boundary_labels" in meta for meta in metadata):
+            boundaries = [torch.as_tensor(meta.get("boundary_labels", []),
+                                         dtype=torch.float32).reshape(-1, 2)
+                          for meta in metadata]
+            batch["boundary_labels"] = torch.nn.utils.rnn.pad_sequence(
+                boundaries, batch_first=True, padding_value=IGNORE).transpose(1, 2)
         return batch
 
 
@@ -562,7 +605,8 @@ class DualAsrFbankDataModule:
             return load_smoothconv_windows(
                 self.smoothconv_fbank_dir, split, directory / f"vad_{split}.jsonl.gz",
                 self.activity_frame_timing, self.args.window_duration,
-                self.args.window_hop, self.args.window_snap)
+                self.args.window_hop, self.args.window_snap,
+                boundary_delay_ms=getattr(self.args, "boundary_delay_ms", 0.0))
         filename = f"reazonspeech_cuts_{split}.jsonl.gz"
         logging.info(f"Loading dual-channel {split} cuts")
         cuts_ch0 = load_manifest_lazy(self.manifest_dir_ch0 / filename)

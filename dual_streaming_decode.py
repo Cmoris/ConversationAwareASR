@@ -1,4 +1,4 @@
-"""Chunked two-lane ASR and Turn decoding. Partial hypotheses may be revised.
+"""Chunked two-lane ASR decoding with turn tags. Partial hypotheses may be revised.
 
 Causal Fbank encoders reuse their caches, running both channels as a batch of
 two. The causal cross-channel interaction and the ASR hypotheses are

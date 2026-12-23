@@ -1,9 +1,11 @@
 import argparse
+import bisect
 from collections import defaultdict
 import gzip
 import inspect
 import json
 import logging
+import math
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -20,38 +22,170 @@ from lhotse.dataset import (
 )
 from lhotse.dataset.input_strategies import AudioSamples, OnTheFlyFeatures, PrecomputedFeatures
 from lhotse.dataset.collation import collate_features
+from lhotse.utils import fastcopy
 from torch.utils.data import DataLoader
 
 from dataprocessing.annotate_vad_vap import ActivityLabels, IGNORE
+from dataprocessing.preparedata import lane_piece
+
+# Window edges are rounded to 10 ms; segment edges within this distance count as inside.
+EDGE_EPS = 0.01
 
 
-def align_activity_labels(targets, path, frame_timing):
-    """Recompute cut labels at the frontend's decision times using recording VAD."""
-    if not path.is_file():
-        if any("vad_25hz" in cut.custom for cut in targets):
-            logging.warning("Missing %s; using the nominal 25 Hz cut labels", path)
-        return
-    by_recording = defaultdict(list)
-    for cut in targets:
-        by_recording[cut.recording_id].append(cut)
-    first_seconds, step_seconds = frame_timing
-    with gzip.open(path, "rt", encoding="utf-8") as stream:
+def merge_intervals(intervals):
+    merged = []
+    for start, end in sorted(intervals):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return merged
+
+
+def snap_time(time, busy, starts, duration, tolerance, margin=0.2):
+    """Move a time inside a busy interval to the nearer adjacent silence within tolerance."""
+    index = bisect.bisect_right(starts, time) - 1
+    if index < 0 or not busy[index][0] < time < busy[index][1]:
+        return time
+    start, end = busy[index]
+    previous_end = busy[index - 1][1] if index > 0 else 0.0
+    next_start = busy[index + 1][0] if index + 1 < len(busy) else duration
+    # Step into the gap by margin, but never past its midpoint.
+    left = max(start - margin, (previous_end + start) / 2)
+    right = min(end + margin, (end + next_start) / 2)
+    options = [t for t in (left, right) if abs(t - time) <= tolerance]
+    return min(options, key=lambda t: abs(t - time)) if options else time
+
+
+def window_spans(duration, busy, window, hop, tolerance, min_duration=1.0):
+    """Sliding windows whose edges are moved out of busy intervals where possible."""
+    starts = [start for start, _ in busy]
+    spans = []
+    for k in range(max(1, math.ceil((duration - window) / hop) + 1)):
+        start = 0.0 if k == 0 else snap_time(k * hop, busy, starts, duration, tolerance)
+        end = min(duration, snap_time(start + window, busy, starts, duration, tolerance))
+        start, end = round(start, 2), math.floor(end * 100) / 100
+        if end - start >= min_duration:
+            spans.append((start, end))
+    return list(dict.fromkeys(spans))
+
+
+def lane_window_target(pieces, start, end, unexplained):
+    """Concatenated lane transcript, and whether ASR is usable for this window.
+
+    A contributing segment cut by a window edge, or IGNORE frames not explained by
+    any segment of this lane (redacted speech), make the lane transcript incomplete.
+    """
+    first, last = math.floor(start * 100), math.ceil(end * 100)
+    valid = bool(unexplained[min(last, len(unexplained) - 1)]
+                 == unexplained[min(first, len(unexplained) - 1)])
+    texts = []
+    for piece_start, piece_end, piece in pieces:
+        if piece_end <= start + EDGE_EPS or piece_start >= end - EDGE_EPS:
+            continue
+        if piece_start < start - EDGE_EPS or piece_end > end + EDGE_EPS:
+            valid = False
+        else:
+            texts.append(piece)
+    return "".join(texts), valid
+
+
+def load_smoothconv_windows(feature_dir: Path, split: str, vad_path: Path, frame_timing,
+                            window: float, hop: float, tolerance: float) -> Tuple[CutSet, CutSet]:
+    """Cut two-speaker recordings into aligned windows with per-lane targets and labels.
+
+    Only recordings with one distinct labelled speaker per physical channel are used.
+    The channel 0 window carries custom lane_text, asr_valid, vad_25hz and vap_25hz.
+    """
+    lanes = ({}, {})
+    speakers = defaultdict(lambda: (set(), set()))
+    for channel in (0, 1):
+        path = feature_dir / split / f"channel_{channel}.jsonl.gz"
+        for cut in CutSet.from_jsonl_lazy(path):
+            if cut.recording.num_channels != 2:
+                continue
+            if cut.channel != channel or cut.recording_id in lanes[channel]:
+                raise ValueError(f"Invalid or duplicate channel {channel} cut: {cut.id}")
+            if cut.start != 0 or abs(cut.duration - cut.recording.duration) > 1e-3:
+                raise ValueError(f"{path} must hold full recordings; rerun compute_fbank")
+            for supervision in cut.supervisions:
+                # Training does not use these vectors; they exhaust host memory.
+                supervision.custom.pop("speech_event_labels", None)
+                speaker = supervision.custom["attributes"].get("speaker")
+                if speaker and speaker.strip().lower() != "unknown":
+                    speakers[cut.recording_id][channel].add(speaker.strip())
+            lanes[channel][cut.recording_id] = cut
+    recordings = {
+        rec_id for rec_id, (left, right) in speakers.items()
+        if len(left) == len(right) == 1 and left != right
+    }
+
+    vads = {}
+    with gzip.open(vad_path, "rt", encoding="utf-8") as stream:
         for line in stream:
             item = json.loads(line)
-            cuts = by_recording.pop(item["recording_id"], [])
-            if not cuts:
-                continue
-            recording = cuts[0].recording
-            rate = item.get("sample_rate", recording.sampling_rate)
-            samples = item.get("num_samples", recording.num_samples)
-            vad = np.asarray(item["vad_100hz"], dtype=np.int8)
-            labels = ActivityLabels(vad, samples, rate)
-            first = round(first_seconds * rate)
-            step = round(step_seconds * rate)
-            for cut in cuts:
-                start = round(cut.start * rate)
-                end = round((cut.start + cut.duration) * rate)
-                cut.custom.update(labels.for_cut(start, end - start, first, step))
+            if item["recording_id"] in recordings:
+                vads[item["recording_id"]] = item
+
+    windows = ([], [])
+    masked = [0, 0]
+    for rec_id in sorted(recordings):
+        pair = (lanes[0].get(rec_id), lanes[1].get(rec_id))
+        if None in pair:
+            raise ValueError(f"Missing channel Fbank for {rec_id}")
+        if pair[0].num_frames != pair[1].num_frames:
+            raise ValueError(f"Unaligned channel Fbanks for {rec_id}")
+        item = vads.get(rec_id)
+        if item is None:
+            raise ValueError(f"No VAD for {rec_id} in {vad_path}")
+        rate, num_samples = item["sample_rate"], item["num_samples"]
+        vad = np.asarray(item["vad_100hz"], dtype=np.int8).reshape(-1, 2)
+        full_frames = num_samples * 100 // rate
+        duration = pair[0].duration
+
+        pieces, unexplained, busy = [], [], []
+        for channel, cut in enumerate(pair):
+            lane = []
+            covered = np.zeros(len(vad), dtype=bool)
+            for supervision in cut.supervisions:
+                covered[math.floor(supervision.start * 100):math.ceil(supervision.end * 100)] = True
+                piece = lane_piece(supervision.text or "", supervision.custom.get("turn"),
+                                   supervision.custom.get("asr_valid", False))
+                if piece is not None:
+                    lane.append((supervision.start, supervision.end, piece))
+                    busy.append((supervision.start, supervision.end))
+            lane.sort(key=lambda p: (p[1], p[0]))
+            pieces.append(lane)
+            unknown = (vad[:, channel] == IGNORE) & ~covered
+            unknown[full_frames:] = False
+            # Redacted or unannotated speech is busy too.
+            edges = np.flatnonzero(np.diff(np.concatenate(([0], unknown.astype(np.int8), [0]))))
+            busy.extend((lo / 100, hi / 100) for lo, hi in zip(edges[::2], edges[1::2]))
+            unexplained.append(np.concatenate(([0], np.cumsum(unknown))))
+        busy = merge_intervals(busy)
+
+        labels = ActivityLabels(vad, num_samples, rate) if frame_timing else None
+        for start, end in window_spans(duration, busy, window, hop, tolerance):
+            texts, valids = zip(*(lane_window_target(pieces[c], start, end, unexplained[c])
+                                  for c in (0, 1)))
+            custom = {"lane_text": list(texts), "asr_valid": list(valids)}
+            if labels is not None:
+                first_sample = round(start * rate)
+                custom.update(labels.for_cut(
+                    first_sample, round(end * rate) - first_sample,
+                    round(frame_timing[0] * rate), round(frame_timing[1] * rate)))
+            window_id = f"{rec_id}/{start:.2f}-{end:.2f}"
+            for channel, cut in enumerate(pair):
+                piece = cut.truncate(offset=start, duration=end - start,
+                                     keep_excessive_supervisions=False)
+                windows[channel].append(fastcopy(
+                    piece, id=window_id, custom=custom if channel == 0 else None))
+                masked[channel] += not valids[channel]
+    if not windows[0]:
+        raise ValueError(f"No eligible two-speaker recordings in {feature_dir / split}")
+    logging.info("SmoothConv %s: %d two-speaker recordings, %d windows, ASR masked lanes %s",
+                 split, len(recordings), len(windows[0]), masked)
+    return CutSet.from_cuts(windows[0]), CutSet.from_cuts(windows[1])
 
 
 def str2bool(value):
@@ -65,8 +199,11 @@ def str2bool(value):
     raise argparse.ArgumentTypeError("Boolean value expected.")
 
 
-class SmoothConvDyadicDataset:
-    """Keep physical channels [0, 1] fixed. Each row has one annotated utterance."""
+class SmoothConvWindowDataset:
+    """Batches of aligned two-channel windows in physical channel order [0, 1].
+
+    lane_text has 2B entries ordered (b0 ch0, b0 ch1, b1 ch0, ...); asr_valid is (B, 2).
+    """
 
     def __init__(self, partners, transforms, return_cuts, use_raw_wav=False, sample_rate=16000):
         self.use_raw_wav = use_raw_wav
@@ -75,34 +212,25 @@ class SmoothConvDyadicDataset:
         self.transforms = transforms
         self.return_cuts = return_cuts
 
-    def __getitem__(self, targets):
-        # Sampling follows supervision IDs. Input order follows the recording.
-        targets = list(targets)
-        target_channels = torch.tensor([cut.channel for cut in targets])
-        lanes = ([], [])
-        for target in targets:
-            partner = self.partners[target.id]
-            if {target.channel, partner.channel} != {0, 1}:
-                raise ValueError(f"Expected physical channels 0 and 1 for {target.id}")
-            lanes[target.channel].append(target)
-            lanes[partner.channel].append(partner)
-
+    def __getitem__(self, cuts):
+        cuts = list(cuts)
         if self.use_raw_wav:
-            # Decode each stereo segment once in physical channel order.
+            # Decode each stereo window once in physical channel order.
             pairs = []
-            for target in targets:
-                recording = target.recording
+            for cut in cuts:
+                recording = cut.recording
                 if recording.sampling_rate != self.sample_rate:
-                    raise ValueError(f"{target.id} requires audio at {self.sample_rate} Hz")
-                audio = recording.load_audio(offset=target.start, duration=target.duration)
+                    raise ValueError(f"{cut.id} requires audio at {self.sample_rate} Hz")
+                audio = recording.load_audio(offset=cut.start, duration=cut.duration)
                 channels = [recording.channel_ids.index(ch) for ch in (0, 1)]
                 pairs.append(torch.from_numpy(audio[channels].T))
             lengths = torch.tensor([pair.size(0) for pair in pairs], dtype=torch.long)
             batch = torch.nn.utils.rnn.pad_sequence(pairs, batch_first=True)
             ch0, ch1 = batch.unbind(dim=2)
         else:
-            ch0, lengths = collate_features(CutSet.from_cuts(lanes[0]))
-            ch1, lengths_ch1 = collate_features(CutSet.from_cuts(lanes[1]))
+            ch0, lengths = collate_features(CutSet.from_cuts(cuts))
+            ch1, lengths_ch1 = collate_features(
+                CutSet.from_cuts(self.partners[cut.id] for cut in cuts))
             if not torch.equal(lengths, lengths_ch1):
                 raise ValueError("Physical channel feature lengths differ")
             # Apply time warping once to the two aligned lanes.
@@ -110,44 +238,16 @@ class SmoothConvDyadicDataset:
             for transform in self.transforms:
                 features = transform(features)
             ch0, ch1 = features.chunk(2, dim=-1)
-        metadata = [cut.custom for cut in targets]
-        supervisions = {
-            "text": [cut.supervisions[0].text for cut in targets],
-            "sequence_idx": torch.arange(len(targets), dtype=torch.int32),
-            ("start_sample" if self.use_raw_wav else "start_frame"): torch.zeros_like(lengths),
-            ("num_samples" if self.use_raw_wav else "num_frames"): lengths,
-        }
-        if self.return_cuts:
-            supervisions["cut"] = targets
-
-        def channel_supervisions(channel):
-            # Retain original batch indices even when only a subset belongs here.
-            rows = (target_channels == channel).nonzero(as_tuple=True)[0]
-            return {
-                key: value[rows] if torch.is_tensor(value) else [value[i] for i in rows.tolist()]
-                for key, value in supervisions.items()
-            }
-
+        metadata = [cut.custom for cut in cuts]
         batch = {
             "inputs": torch.stack((ch0, ch1), dim=1),
             "input_lens": lengths,
-            "inputs_ch0": ch0,
-            "inputs_ch1": ch1,
-            "input_lens_ch0": lengths,
-            "input_lens_ch1": lengths,
-            "supervisions": supervisions,
-            "supervisions_ch0": channel_supervisions(0),
-            "supervisions_ch1": channel_supervisions(1),
-            "target_channel": target_channels,
-            "partner_channel": 1 - target_channels,
-            "event_labels_present": torch.tensor([meta["event_labels_present"] for meta in metadata]),
-            "turn_label_id": torch.tensor([meta["turn_label_id"] for meta in metadata]),
-            "turn_labels": torch.tensor([meta["turn_labels"] for meta in metadata], dtype=torch.float32),
-            "turn_label_present": torch.tensor([meta["turn_label_present"] for meta in metadata]),
-            # Physical channel (0/1) holding the floor after this event; -100 if unknown.
-            "floor_label_id": torch.tensor([meta.get("floor_label_id", -100) for meta in metadata]),
-            "asr_valid": torch.tensor([meta["asr_valid"] for meta in metadata]),
+            "ids": [cut.id for cut in cuts],
+            "lane_text": [text for meta in metadata for text in meta["lane_text"]],
+            "asr_valid": torch.tensor([meta["asr_valid"] for meta in metadata], dtype=torch.bool),
         }
+        if self.return_cuts:
+            batch["cuts"] = cuts
         if any("vad_25hz" in meta or "vap_25hz" in meta for meta in metadata):
             vad = [torch.as_tensor(meta.get("vad_25hz", []), dtype=torch.float32).reshape(-1, 2)
                    for meta in metadata]
@@ -158,57 +258,6 @@ class SmoothConvDyadicDataset:
             batch["vap_labels"] = torch.nn.utils.rnn.pad_sequence(
                 vap, batch_first=True, padding_value=IGNORE)
         return batch
-
-
-def load_smoothconv_dyads(feature_dir: Path, split: str) -> Tuple[CutSet, CutSet]:
-    """Select recordings with one distinct labelled speaker per physical channel."""
-    lanes = []
-    speakers = defaultdict(lambda: (set(), set()))
-    for channel in (0, 1):
-        lane = {}
-        path = feature_dir / split / f"channel_{channel}.jsonl.gz"
-        for cut in CutSet.from_jsonl_lazy(path):
-            if cut.recording.num_channels != 2:
-                continue
-            if cut.channel != channel or cut.id in lane:
-                raise ValueError(f"Invalid or duplicate channel {channel} cut: {cut.id}")
-            # Training does not use these vectors. With thousands of event
-            # classes, keeping them for every cut exhausts host memory.
-            cut.custom.pop("speech_event_labels", None)
-            for supervision in cut.supervisions:
-                supervision.custom.pop("speech_event_labels", None)
-            lane[cut.id] = cut
-            for supervision in cut.supervisions:
-                speaker = supervision.custom["attributes"].get("speaker")
-                if speaker and speaker.strip().lower() != "unknown":
-                    speakers[cut.recording_id][channel].add(speaker.strip())
-        lanes.append(lane)
-
-    recordings = {
-        rec_id for rec_id, (left, right) in speakers.items()
-        if len(left) == len(right) == 1 and left != right
-    }
-    targets, partners = [], []
-    for cut_id in sorted(lanes[0].keys() | lanes[1].keys()):
-        left, right = (lane.get(cut_id) for lane in lanes)
-        reference = left if left is not None else right
-        if reference.recording_id not in recordings:
-            continue
-        if left is None or right is None:
-            raise ValueError(f"Missing partner Fbank for {cut_id}")
-        if (left.recording_id, left.start, left.duration, left.num_frames, left.num_features) != (
-            right.recording_id, right.start, right.duration, right.num_frames, right.num_features
-        ):
-            raise ValueError(f"Unaligned channel Fbanks for {cut_id}")
-        target, partner = (left, right) if left.custom["target_channel"] == 0 else (right, left)
-        if len(target.supervisions) != 1 or partner.supervisions:
-            raise ValueError(f"Expected exactly one target supervision for {cut_id}")
-        targets.append(target)
-        partners.append(partner)
-    if not targets:
-        raise ValueError(f"No eligible two-speaker recordings in {feature_dir / split}")
-    logging.info("SmoothConv %s: %d two-speaker recordings, %d pairs", split, len(recordings), len(targets))
-    return CutSet.from_cuts(targets), CutSet.from_cuts(partners)
 
 
 class DualChannelK2SpeechRecognitionDataset:
@@ -340,6 +389,12 @@ class DualAsrFbankDataModule:
         )
         group.add_argument("--activity-manifest-dir", type=Path,
                            help="Directory containing vad_<split>.jsonl.gz (default: Fbank parent)")
+        group.add_argument("--window-duration", type=float, default=20.0,
+                           help="SmoothConv training window length in seconds")
+        group.add_argument("--window-hop", type=float, default=10.0,
+                           help="Nominal shift between SmoothConv window starts")
+        group.add_argument("--window-snap", type=float, default=2.0,
+                           help="Max seconds a window edge moves to leave a speech segment")
         group.add_argument("--max-duration", type=float, default=200.0)
         group.add_argument("--bucketing-sampler", type=str2bool, default=True)
         group.add_argument("--num-buckets", type=int, default=30)
@@ -416,7 +471,7 @@ class DualAsrFbankDataModule:
             )
         if self.smoothconv_fbank_dir is not None:
             raw = getattr(self.args, "use_raw_wav", False)
-            return SmoothConvDyadicDataset(
+            return SmoothConvWindowDataset(
                 cuts_ch1, [] if raw else self._input_transforms(train, frame_labels),
                 self.args.return_cuts,
                 use_raw_wav=raw, sample_rate=getattr(self.args, "sample_rate", 16000),
@@ -502,13 +557,12 @@ class DualAsrFbankDataModule:
 
     def _load_pair(self, split: str) -> Tuple[CutSet, CutSet]:
         if self.smoothconv_fbank_dir is not None:
-            targets, partners = load_smoothconv_dyads(self.smoothconv_fbank_dir, split)
-            if self.activity_frame_timing is not None:
-                directory = (getattr(self.args, "activity_manifest_dir", None)
-                             or self.smoothconv_fbank_dir.parent)
-                align_activity_labels(targets, directory / f"vad_{split}.jsonl.gz",
-                                      self.activity_frame_timing)
-            return targets, partners
+            directory = (getattr(self.args, "activity_manifest_dir", None)
+                         or self.smoothconv_fbank_dir.parent)
+            return load_smoothconv_windows(
+                self.smoothconv_fbank_dir, split, directory / f"vad_{split}.jsonl.gz",
+                self.activity_frame_timing, self.args.window_duration,
+                self.args.window_hop, self.args.window_snap)
         filename = f"reazonspeech_cuts_{split}.jsonl.gz"
         logging.info(f"Loading dual-channel {split} cuts")
         cuts_ch0 = load_manifest_lazy(self.manifest_dir_ch0 / filename)

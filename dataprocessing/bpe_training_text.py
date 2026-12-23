@@ -1,4 +1,4 @@
-"""Export the ASR text for BPE from the two-speaker train splits of one or more datasets."""
+"""Export tagged lane-transcript pieces for BPE from the two-speaker train splits."""
 
 import argparse
 from collections import defaultdict
@@ -6,6 +6,8 @@ from contextlib import ExitStack
 import gzip
 import json
 from pathlib import Path
+
+from dataprocessing.preparedata import lane_piece
 
 
 def iter_cuts(fbank_dir, channel):
@@ -19,7 +21,7 @@ def iter_cuts(fbank_dir, channel):
 
 
 def dyad_recordings(fbank_dir):
-    """Same rule as load_smoothconv_dyads: one distinct labelled speaker per channel."""
+    """Same rule as load_smoothconv_windows: one distinct labelled speaker per channel."""
     speakers = defaultdict(lambda: (set(), set()))
     for channel in (0, 1):
         for cut in iter_cuts(fbank_dir, channel):
@@ -50,23 +52,23 @@ def main():
             recordings = dyad_recordings(fbank_dir)
             for channel in (0, 1):
                 for cut in iter_cuts(fbank_dir, channel):
-                    custom = cut.get("custom") or {}
-                    if (custom.get("target_channel") != channel
-                            or cut["recording"]["id"] not in recordings
-                            or not custom.get("asr_valid")
-                            or len(cut["supervisions"]) != 1):
+                    if cut["recording"]["id"] not in recordings:
                         continue
-                    text = " ".join(cut["supervisions"][0].get("text", "").split())
-                    if text:
+                    for supervision in cut["supervisions"]:
+                        custom = supervision.get("custom") or {}
+                        piece = lane_piece(supervision.get("text") or "", custom.get("turn"),
+                                           custom.get("asr_valid", False))
+                        if piece is None:
+                            continue
                         if output is None:
                             output = stack.enter_context(args.output.open("x", encoding="utf-8"))
-                        output.write(text + "\n")
+                        output.write(piece + "\n")
                         count += 1
             print(f"{fbank_dir}: {len(recordings)} two-speaker recordings, "
-                  f"{count} training utterances so far")
+                  f"{count} training segments so far")
     if count == 0:
         parser.error("No eligible two-speaker training transcripts found in the Fbank manifests")
-    print(f"Wrote {count} training utterances to {args.output}")
+    print(f"Wrote {count} training segments to {args.output}")
 
 
 if __name__ == "__main__":

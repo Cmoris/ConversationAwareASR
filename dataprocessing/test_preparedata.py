@@ -152,8 +152,8 @@ class PrepareSmoothConvTest(unittest.TestCase):
         summary = prepare_dataset(self.root / "input", output)
         labels = json.loads((output / "speech_event_labels.json").read_text())
         turn_ids = json.loads((output / "turn_labels.json").read_text())
-        self.assertEqual(turn_ids, {"complete": 0, "wait": 1})
-        self.assertEqual(summary["num_turn_classes"], 2)
+        self.assertEqual(turn_ids, {"backchannel": 0, "complete": 1, "incomplete": 2, "wait": 3})
+        self.assertEqual(summary["num_turn_classes"], 4)
         self.assertEqual(summary["turn_class_names"], list(turn_ids))
         self.assertEqual(summary["turn_counts"]["wait"], 1)
         self.assertEqual(summary["num_speech_event_classes"], 4)
@@ -169,7 +169,7 @@ class PrepareSmoothConvTest(unittest.TestCase):
             self.assertEqual(len(sups), len(cuts))
             for supervision in sups:
                 self.assertEqual(len(supervision.custom["speech_event_labels"]), 4)
-                self.assertEqual(len(supervision.custom["turn_labels"]), 2)
+                self.assertEqual(len(supervision.custom["turn_labels"]), 4)
                 self.assertEqual(supervision.custom["turn_label_id"],
                                  turn_ids.get(supervision.custom["turn"], -100))
             for cut in cuts:
@@ -205,12 +205,13 @@ class PrepareSmoothConvTest(unittest.TestCase):
         path.write_text(json.dumps(data), encoding="utf-8")
         output = self.root / "output"
         summary = prepare_dataset(self.root / "input", output, dev_ratio=0, test_ratio=0)
-        self.assertEqual(summary["num_turn_classes"], 0)
-        self.assertEqual(json.loads((output / "turn_labels.json").read_text()), {})
+        self.assertEqual(summary["num_turn_classes"], 4)
+        self.assertEqual(list(json.loads((output / "turn_labels.json").read_text())),
+                         ["backchannel", "complete", "incomplete", "wait"])
         for cut in CutSet.from_file(output / "smoothconv_cuts_train.jsonl.gz"):
             self.assertFalse(cut.custom["turn_label_present"])
             self.assertEqual(cut.custom["turn_label_id"], -100)
-            self.assertEqual(cut.custom["turn_labels"], [])
+            self.assertEqual(cut.custom["turn_labels"], [0, 0, 0, 0])
         data["instances"][0]["attributes"]["turn"] = ["complete"]
         path.write_text(json.dumps(data), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "turn must be a string"):

@@ -17,6 +17,7 @@
 
 
 import argparse
+from collections import defaultdict
 from contextlib import ExitStack
 from dataclasses import replace
 import gzip
@@ -41,7 +42,7 @@ from lhotse import (  # See the following for why LilcomChunkyWriter is preferre
     RecordingSet,
     SupervisionSet,
 )
-from lhotse.cut import MonoCut
+from lhotse.cut import MonoCut, MultiCut
 from lhotse.features.io import NumpyFilesWriter
 
 # fmt: on
@@ -107,6 +108,25 @@ def store_channels(cuts, output_dir, extractor, writer_type):
                     logging.info("%s: extracted %d cuts", output_dir.name, count)
         staging.rename(output_dir)
     logging.info("%s: wrote %d cuts across channels %s", output_dir.name, count, sorted(manifests))
+
+
+def recording_cuts(manifest_dir, split):
+    """One full-length cut per two-channel recording with all its supervisions.
+
+    Training windows are cut from these at load time, so the window length can
+    change without recomputing features.
+    """
+    by_recording = defaultdict(list)
+    for supervision in SupervisionSet.from_file(manifest_dir / f"supervisions_{split}.jsonl.gz"):
+        by_recording[supervision.recording_id].append(supervision)
+    for recording in RecordingSet.from_file(manifest_dir / f"recordings_{split}.jsonl.gz"):
+        if sorted(recording.channel_ids) != [0, 1]:
+            continue
+        yield MultiCut(
+            id=recording.id, start=0.0, duration=recording.duration, channel=[0, 1],
+            recording=recording,
+            supervisions=sorted(by_recording[recording.id], key=lambda s: (s.start, s.channel)),
+        )
 
 
 def make_cutset_blueprints(
@@ -175,7 +195,7 @@ def main():
             if not smoothconv[split].is_file():
                 raise FileNotFoundError(smoothconv[split])
         for split in args.splits:
-            cuts = CutSet.from_jsonl_lazy(smoothconv[split])
+            cuts = recording_cuts(args.manifest_dir, split)
             store_channels(islice(cuts, args.limit), output / split, extractor, writer_type)
         return
 

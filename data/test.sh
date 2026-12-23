@@ -1,8 +1,9 @@
-python data/test_dual_channel_datamodule.py \
-  --manifest-dir-ch0 /home/m-wu/proj/ASR/dataprocessing/cuts \
-  --manifest-dir-ch1 /home/m-wu/proj/ASR/dataprocessing/cuts \
-  --split train \
+python -m data.test_dual_channel_datamodule \
+  --smoothconv-fbank-dir dataprocessing/smoothconv_cuts/fbank \
+  --split dev \
   --num-batches 2 \
-  --max-duration 500 \
+  --max-samples 4 \
+  --max-duration 30 \
   --num-workers 0 \
-  --return-cuts true
+  --return-cuts true \
+  --with-activity true

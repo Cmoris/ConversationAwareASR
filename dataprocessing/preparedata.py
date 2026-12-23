@@ -4,7 +4,7 @@ Each annotation produces one cut with one target supervision. Multichannel cuts
 keep all synchronized channels. Empty transcripts are retained for event tasks.
 Every utterance has a fixed-length speech_event_labels vector using the global
 class order in speech_event_labels.json, shared by train/dev/test.
-Turn labels use a separate global mapping in turn_labels.json. Missing turn
+Turn labels use the fixed TURN_CLASSES order, written to turn_labels.json. Missing turn
 annotations have turn_label_id=-100 and an all-zero turn_labels vector.
 """
 
@@ -62,7 +62,19 @@ def split_conversations(group_ids, dev_ratio=0.1, test_ratio=0.1, seed=42):
             for i, g in enumerate(groups)}
 
 
+# Fixed so that every dataset and split shares the same turn head layout.
+TURN_CLASSES = ("backchannel", "complete", "incomplete", "wait")
 SUBSTANTIVE_TURNS = {"complete", "incomplete", "wait"}
+# Each segment in a lane transcript ends with its turn tag, or <seg> if unlabelled.
+SEGMENT_TAG = "<seg>"
+LANE_TAGS = tuple(f"<{turn}>" for turn in TURN_CLASSES) + (SEGMENT_TAG,)
+
+
+def lane_piece(text, turn, asr_valid):
+    """Lane transcript piece of one segment, or None if it carries no ASR or turn target."""
+    if not asr_valid and turn is None:
+        return None
+    return " ".join(text.split()) + (f"<{turn}>" if turn in TURN_CLASSES else SEGMENT_TAG)
 
 
 def floor_event_type(turn):
@@ -455,6 +467,10 @@ def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate
                 recording, supervisions, cuts = prepare_recording(
                     path, data_dir, cut_mode, sampling_rate, text_mode,
                     dataset_format=dataset_format, wav_index=wav_index)
+                if not supervisions:
+                    # Lhotse validation fails on an empty set; nothing to train on.
+                    logging.warning("Skipping %s: no usable segments", path)
+                    continue
                 # Silero refinement loads audio after manifest validation.
                 validate_recordings_and_supervisions(
                     RecordingSet.from_recordings([recording]),
@@ -493,6 +509,9 @@ def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate
                 for supervision in supervisions:
                     event_counts.update(supervision.custom["speech_events"])
                     if supervision.custom["turn_label_present"]:
+                        if supervision.custom["turn"] not in TURN_CLASSES:
+                            raise ValueError(f"{path}: unknown turn "
+                                             f"{supervision.custom['turn']!r}")
                         turn_counts[supervision.custom["turn"]] += 1
                 if index % 100 == 0:
                     logging.info("Read %d/%d recordings", index, len(annotations))
@@ -501,7 +520,7 @@ def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate
         # An utterance may have multiple positive classes. Missing annotations are
         # distinguished from an explicitly empty list by event_labels_present.
         labels = {label: i for i, label in enumerate(sorted(event_counts))}
-        turn_label_ids = {label: i for i, label in enumerate(sorted(turn_counts))}
+        turn_label_ids = {label: i for i, label in enumerate(TURN_CLASSES)}
 
         def add_targets(custom):
             vector = [0] * len(labels)

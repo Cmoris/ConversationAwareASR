@@ -1,4 +1,7 @@
-"""Decode the transcript and turn label of each channel from SmoothConv pairs or a stereo WAV.
+"""Decode the tagged transcript of each channel from SmoothConv windows or a stereo WAV.
+
+Each segment in a lane transcript ends with a turn tag (<complete>, <seg>, ...).
+Metrics: CER on the text without tags, and tag error rate on the tag sequences.
 
 Example: python dual_decode.py --exp-dir zipformer/exp --epoch 30 --split test
 Use only trusted local training checkpoints (they contain pickled training metadata).
@@ -7,6 +10,7 @@ Use only trusted local training checkpoints (they contain pickled training metad
 import argparse
 import json
 import logging
+import re
 from pathlib import Path
 
 import torch
@@ -14,8 +18,9 @@ from lhotse import Fbank, FbankConfig, Recording
 from lhotse.dataset import SimpleCutSampler
 from torch.utils.data import DataLoader
 
-from data.dual_channel_datamodule import SmoothConvDyadicDataset, load_smoothconv_dyads
+from data.dual_channel_datamodule import SmoothConvWindowDataset, load_smoothconv_windows
 from data.tokenizer import Tokenizer
+from dataprocessing.preparedata import LANE_TAGS
 from dual_channel_asr_train import get_model, get_parser as training_parser
 from model.beam_search import greedy_search_batch, modified_beam_search
 from utils.checkpoint import average_checkpoints, average_checkpoints_with_averaged_model
@@ -35,12 +40,19 @@ def get_parser():
     parser.add_argument("--lang", type=Path, help="Override the checkpoint tokenizer directory")
     parser.add_argument("--lang-type", choices=["bpe", "char"])
     parser.add_argument("--smoothconv-fbank-dir", type=Path)
+    parser.add_argument("--activity-manifest-dir", type=Path,
+                        help="Directory with vad_<split>.jsonl.gz (default: Fbank parent)")
+    parser.add_argument("--window-duration", type=float,
+                        help="Default: the training window duration")
+    parser.add_argument("--window-hop", type=float,
+                        help="Default: the window duration (non-overlapping windows)")
+    parser.add_argument("--window-snap", type=float, help="Default: the training value")
     parser.add_argument("--split", choices=["dev", "test", "train"], default="test")
-    parser.add_argument("--wav", type=Path, help="Decode a single stereo utterance instead of a split")
+    parser.add_argument("--wav", type=Path, help="Decode a single stereo file instead of a split")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--max-duration", type=float, default=60.0, help="Batch duration in seconds")
-    parser.add_argument("--limit", type=int, help="Decode at most this many utterances")
+    parser.add_argument("--limit", type=int, help="Decode at most this many windows")
     parser.add_argument("--decoding-method", choices=["greedy_search", "modified_beam_search", "ctc"],
                         help="Defaults to RNN-T greedy when available, otherwise CTC")
     parser.add_argument("--beam", type=int, default=4)
@@ -72,8 +84,8 @@ def load_model(args):
     path = select_checkpoint(args)
     logging.info("Loading %s", path)
     saved = torch.load(path, map_location="cpu", weights_only=False)
-    if "model" not in saved or "turn_label_names" not in saved:
-        raise ValueError("Expected a dual_channel_asr_train.py checkpoint with turn_label_names")
+    if "model" not in saved:
+        raise ValueError("Expected a dual_channel_asr_train.py checkpoint")
     weights = saved.pop("model")
     params = AttributeDict(vars(training_parser().parse_args([])))
     for key in ("optimizer", "scheduler", "grad_scaler", "sampler", "model_avg"):
@@ -144,23 +156,31 @@ def batches(args, params):
         return
     root = args.smoothconv_fbank_dir or Path(params.get("smoothconv_fbank_dir")
                                              or "dataprocessing/smoothconv_cuts/fbank")
-    targets, partners = load_smoothconv_dyads(root, args.split)
+    vad_dir = args.activity_manifest_dir or params.get("activity_manifest_dir") or root.parent
+    window = args.window_duration or params.get("window_duration") or 20.0
+    snap = args.window_snap if args.window_snap is not None else params.get("window_snap", 2.0)
+    cuts, partners = load_smoothconv_windows(
+        root, args.split, Path(vad_dir) / f"vad_{args.split}.jsonl.gz", None,
+        window, args.window_hop or window, snap)
     if args.limit:
-        targets = targets.subset(first=min(args.limit, len(targets)))
-    dataset = SmoothConvDyadicDataset(
-        partners, [], True, use_raw_wav=params.use_raw_wav, sample_rate=params.sample_rate,
+        cuts = cuts.subset(first=min(args.limit, len(cuts)))
+    dataset = SmoothConvWindowDataset(
+        partners, [], False, use_raw_wav=params.use_raw_wav, sample_rate=params.sample_rate,
     )
-    sampler = SimpleCutSampler(targets, max_duration=args.max_duration, shuffle=False)
-    for batch in DataLoader(dataset, sampler=sampler, batch_size=None, num_workers=args.num_workers):
-        batch["ids"] = [cut.id for cut in batch["supervisions"]["cut"]]
-        yield batch
+    sampler = SimpleCutSampler(cuts, max_duration=args.max_duration, shuffle=False)
+    yield from DataLoader(dataset, sampler=sampler, batch_size=None, num_workers=args.num_workers)
+
+
+TAG_PATTERN = re.compile("|".join(map(re.escape, LANE_TAGS)))
+
+
+def split_tags(text):
+    """Return (text without lane tags, tag names in order)."""
+    return TAG_PATTERN.sub("", text), [t[1:-1] for t in TAG_PATTERN.findall(text)]
 
 
 def recognize(model, sp, params, args, out):
-    """Decode both lanes from :meth:`forward_dialogue` outputs.
-
-    Turn and boundary are read at each lane's last frame.
-    """
+    """Decode both lanes from :meth:`forward_dialogue` outputs."""
     encoded = out["encoder_out"].flatten(0, 1)
     lengths = out["lengths"].repeat_interleave(2)
     if args.decoding_method == "ctc":
@@ -172,21 +192,13 @@ def recognize(model, sp, params, args, out):
     else:
         tokens = greedy_search_batch(model, encoded, lengths)
     texts = sp.decode(tokens)
-    last = out["lengths"] - 1
-    rows = torch.arange(last.numel(), device=last.device)
-    turn = out["turn_logits"][rows, :, last].float().softmax(-1).tolist()  # (B, 2, S)
-    boundary = out["boundary_logits"][rows, :, last].float().sigmoid().tolist()  # (B, 2)
     results = []
-    for b in range(last.numel()):
+    for b in range(out["lengths"].numel()):
         lanes = []
         for c in range(2):
-            prob = turn[b][c]
-            lanes.append(dict(
-                text=texts[2 * b + c],
-                turn=params.turn_label_names[max(range(len(prob)), key=prob.__getitem__)],
-                turn_probabilities=dict(zip(params.turn_label_names, prob)),
-                boundary_probability=boundary[b][c],
-            ))
+            text = texts[2 * b + c]
+            plain, turns = split_tags(text)
+            lanes.append(dict(text=text, plain_text=plain, turns=turns))
         results.append(dict(lanes=lanes))
     return results
 
@@ -279,45 +291,40 @@ def run(args, decoder=decode_batch, mode="offline"):
     out = args.output_dir or (args.checkpoint_path.parent / mode /
           f"{args.checkpoint_path.stem}-{suffix}-{args.avg}-{args.decoding_method}-{tag}")
     out.mkdir(parents=True, exist_ok=True)
-    total = correct = turns = reference_chars = character_errors = insertions = deletions = substitutions = 0
-    confusion = {label: dict.fromkeys(params.turn_label_names, 0) for label in params.turn_label_names}
+    total = lanes_scored = reference_chars = character_errors = insertions = deletions = substitutions = 0
+    reference_tags = tag_errors = 0
     with (out / "predictions.jsonl").open("w", encoding="utf8") as f:
         for batch in batches(args, params):
             for i, result in decoder(model, sp, params, args, batch):
                 result["id"] = batch["ids"][i]
-                if "target_channel" in batch:
-                    channel = int(batch["target_channel"][i])
-                    result["target_channel"] = channel
-                    result["text"] = result["lanes"][channel]["text"]
-                    result["turn"] = result["lanes"][channel]["turn"]
                 if result["final"]:
                     total += 1
-                    if "supervisions" in batch:
-                        if batch["asr_valid"][i]:
-                            ref = batch["supervisions"]["text"][i]
-                            result["reference"] = ref
-                            reference_chars += len(cer_units(ref))
-                            errors, I, D, S = edit_error_counts(ref, result["text"])
+                    if "lane_text" in batch:
+                        for c, lane in enumerate(result["lanes"]):
+                            if not batch["asr_valid"][i, c]:
+                                lane["reference"] = None
+                                continue
+                            ref = batch["lane_text"][2 * i + c]
+                            lane["reference"] = ref
+                            ref_plain, ref_turns = split_tags(ref)
+                            lanes_scored += 1
+                            reference_chars += len(cer_units(ref_plain))
+                            errors, I, D, S = edit_error_counts(ref_plain, lane["plain_text"])
                             character_errors += errors
                             insertions += I
                             deletions += D
                             substitutions += S
-                        label = int(batch["turn_label_id"][i])
-                        if label != -100:
-                            result["reference_turn"] = params.turn_label_names[label]
-                            confusion[result["reference_turn"]][result["turn"]] += 1
-                            turns += 1
-                            correct += int(result["turn"] == result["reference_turn"])
+                            reference_tags += len(ref_turns)
+                            tag_errors += edit_distance(ref_turns, lane["turns"])
                 line = json.dumps(result, ensure_ascii=False)
                 f.write(line + "\n")
                 if args.wav:
                     print(line, flush=True)
-    metrics = dict(utterances=total, reference_chars=reference_chars,
+    metrics = dict(windows=total, lanes_scored=lanes_scored, reference_chars=reference_chars,
                    character_errors=character_errors, cer_percent=100 * character_errors / reference_chars if reference_chars else None,
                    I=insertions, D=deletions, S=substitutions,
-                   turn_count=turns, turn_correct=correct,
-                   turn_accuracy=correct / turns if turns else None,
-                   turn_confusion=confusion if turns else None)
+                   reference_tags=reference_tags, tag_errors=tag_errors,
+                   tag_error_percent=100 * tag_errors / reference_tags if reference_tags else None)
     (out / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf8")
     logging.info("%s: %s", out, metrics)
     return metrics

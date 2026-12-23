@@ -1,251 +1,98 @@
 #!/usr/bin/env python3
-"""
-Smoke test for DualAsrFbankDataModule / DualChannelK2SpeechRecognitionDataset.
+"""Print what DualAsrFbankDataModule yields for SmoothConv windows.
 
-Example:
-  python test_dual_channel_datamodule.py \
-    --manifest-dir-ch0 data/manifests_A \
-    --manifest-dir-ch1 data/manifests_B \
-    --split train \
-    --num-batches 2 \
-    --max-duration 30 \
-    --num-workers 0 \
-    --return-cuts true
-
-Assumption:
-  This script is placed next to dual_channel_datamodule.py, or that module is
-  importable from PYTHONPATH.
+Run from the project root:
+  python -m data.test_dual_channel_datamodule \
+    --smoothconv-fbank-dir dataprocessing/smoothconv_cuts/fbank --split dev
 """
 
 import argparse
 import logging
-from pathlib import Path
-from typing import Dict, Iterable, List, Tuple
 
 import torch
-from lhotse import CutSet, load_manifest_lazy
 
-if __package__:
-    from .dual_channel_datamodule import DualAsrFbankDataModule
-else:
-    from dual_channel_datamodule import DualAsrFbankDataModule
+from data.dual_channel_datamodule import DualAsrFbankDataModule, str2bool
 
-
-SPLIT_TO_FILE = {
-    "train": "reazonspeech_cuts_train.jsonl.gz",
-    "dev": "reazonspeech_cuts_dev.jsonl.gz",
-    "valid": "reazonspeech_cuts_dev.jsonl.gz",
-    "test": "reazonspeech_cuts_test.jsonl.gz",
-}
+# Frame timing used by Fbank + causal Zipformer (see activity_frame_timing in
+# dual_channel_asr_train.py): first decision at 0.1775 s, then every 40 ms.
+FRAME_TIMING = (0.1775, 0.040)
 
 
-def str2bool(v):
-    if isinstance(v, bool):
-        return v
-    v = v.lower()
-    if v in ("yes", "true", "t", "1", "y"):
-        return True
-    if v in ("no", "false", "f", "0", "n"):
-        return False
-    raise argparse.ArgumentTypeError(f"Expected bool, got: {v}")
-
-
-def iter_first(cuts: CutSet, n: int):
-    for i, cut in enumerate(cuts):
-        if i >= n:
-            break
-        yield cut
-
-
-def check_manifest_files(args) -> Tuple[Path, Path]:
-    filename = SPLIT_TO_FILE[args.split]
-    ch0_path = args.manifest_dir_ch0 / filename
-    ch1_path = args.manifest_dir_ch1 / filename
-    if not ch0_path.is_file():
-        raise FileNotFoundError(f"Channel 0 manifest not found: {ch0_path}")
-    if not ch1_path.is_file():
-        raise FileNotFoundError(f"Channel 1 manifest not found: {ch1_path}")
-    print(f"[OK] ch0 manifest: {ch0_path}")
-    print(f"[OK] ch1 manifest: {ch1_path}")
-    return ch0_path, ch1_path
-
-
-def check_pairing(cuts0: CutSet, cuts1: CutSet, num_check: int, duration_tol: float):
-    """
-    Check that the first `num_check` cuts in ch0 can be found in ch1 by id.
-    For large lazy manifests, this avoids materializing all cuts unless needed.
-    """
-    print(f"\n[Pairing check] building ch1 id index from lazy manifest ...")
-    cuts1_by_id: Dict[str, object] = {c.id: c for c in cuts1}
-    print(f"[Pairing check] ch1 indexed cuts: {len(cuts1_by_id)}")
-
-    missing: List[str] = []
-    duration_mismatch: List[Tuple[str, float, float]] = []
-    checked = 0
-
-    for c0 in iter_first(cuts0, num_check):
-        checked += 1
-        c1 = cuts1_by_id.get(c0.id)
-        if c1 is None:
-            missing.append(c0.id)
-            continue
-        if abs(c0.duration - c1.duration) > duration_tol:
-            duration_mismatch.append((c0.id, c0.duration, c1.duration))
-
-    print(f"[Pairing check] checked first {checked} ch0 cuts")
-    if missing:
-        print(f"[BAD] missing in ch1: {len(missing)} examples, first 10 = {missing[:10]}")
+def describe(name, value):
+    if torch.is_tensor(value):
+        print(f"  {name}: shape={tuple(value.shape)} dtype={value.dtype}")
+    elif isinstance(value, dict):
+        print(f"  {name}: dict keys={list(value.keys())}")
     else:
-        print("[OK] all checked ch0 cut ids exist in ch1")
-
-    if duration_mismatch:
-        print(
-            f"[WARN] duration mismatch > {duration_tol}s: "
-            f"{len(duration_mismatch)} examples, first 5 = {duration_mismatch[:5]}"
-        )
-    else:
-        print(f"[OK] all checked paired durations are within {duration_tol}s")
-
-    if missing:
-        raise RuntimeError("Pairing check failed: some ch0 cut ids are missing in ch1.")
+        print(f"  {name}: {type(value).__name__}")
 
 
-def tensor_info(name: str, x):
-    if torch.is_tensor(x):
-        print(f"  {name}: shape={tuple(x.shape)}, dtype={x.dtype}, device={x.device}")
-    else:
-        print(f"  {name}: type={type(x)}")
+def show_batch(batch, max_samples):
+    print(f"keys: {list(batch.keys())}")
+    for key, value in batch.items():
+        describe(key, value)
 
+    x = batch["inputs"]
+    assert x.ndim == 4 and x.shape[1] == 2, f"Expected (B,2,T,F), got {tuple(x.shape)}"
 
-def print_supervision_info(name: str, sups, max_items: int = 3):
-    print(f"  {name}: keys={list(sups.keys())}")
-    for key in ("text", "cut", "sequence_idx", "start_frame", "num_frames"):
-        if key not in sups:
-            continue
-        value = sups[key]
-        if key == "cut":
-            try:
-                ids = [c.id for c in value[:max_items]]
-            except Exception:
-                ids = str(type(value))
-            print(f"    {key}: {ids}")
-        elif torch.is_tensor(value):
-            print(f"    {key}: shape={tuple(value.shape)}, first={value[:max_items].tolist()}")
-        else:
-            print(f"    {key}: {value[:max_items] if hasattr(value, '__getitem__') else value}")
-
-
-def check_dataloader(args):
-    dm = DualAsrFbankDataModule(args)
-
-    if args.split == "train":
-        cuts_pair = dm.train_cuts()
-        dl = dm.train_dataloaders(cuts_pair)
-    elif args.split in ("dev", "valid"):
-        cuts_pair = dm.valid_cuts()
-        dl = dm.valid_dataloaders(cuts_pair)
-    else:
-        cuts_pair = dm.test_cuts()
-        dl = dm.test_dataloaders(cuts_pair)
-
-    print(f"\n[Dataloader check] split={args.split}")
-    for batch_idx, batch in enumerate(dl):
-        if batch_idx >= args.num_batches:
-            break
-
-        print(f"\nBatch {batch_idx}")
-        print(f"  batch keys: {list(batch.keys())}")
-        breakpoint()
-        tensor_info("inputs", batch["inputs"])
-        tensor_info("input_lens", batch["input_lens"])
-        tensor_info("inputs_ch0", batch["inputs_ch0"])
-        tensor_info("inputs_ch1", batch["inputs_ch1"])
-        tensor_info("input_lens_ch0", batch["input_lens_ch0"])
-        tensor_info("input_lens_ch1", batch["input_lens_ch1"])
-
-        x = batch["inputs"]
-        assert x.ndim in (3, 4), f"Expected [B,2,T] or [B,2,T,F], got {tuple(x.shape)}"
-        assert x.shape[1] == 2, f"Expected channel dim == 2, got {tuple(x.shape)}"
-        assert torch.equal(batch["inputs_ch0"], x[:, 0]), "inputs_ch0 != inputs[:, 0]"
-        assert torch.equal(batch["inputs_ch1"], x[:, 1]), "inputs_ch1 != inputs[:, 1]"
-        assert torch.equal(
-            batch["input_lens"],
-            torch.maximum(batch["input_lens_ch0"], batch["input_lens_ch1"]),
-        ), "input_lens is not max(ch0, ch1)"
-
-        print_supervision_info("supervisions_ch0", batch["supervisions_ch0"])
-        print_supervision_info("supervisions_ch1", batch["supervisions_ch1"])
-
-    print("\n[OK] dataloader smoke test finished.")
-
-
-def get_parser():
-    parser = argparse.ArgumentParser()
-
-    # Reuse the datamodule's own options so defaults stay consistent.
-    DualAsrFbankDataModule.add_arguments(parser)
-
-    parser.add_argument(
-        "--split",
-        choices=["train", "dev", "valid", "test"],
-        default="train",
-        help="Which split to test.",
-    )
-    parser.add_argument(
-        "--num-batches",
-        type=int,
-        default=2,
-        help="Number of batches to draw from the dataloader.",
-    )
-    parser.add_argument(
-        "--num-pair-check",
-        type=int,
-        default=100,
-        help="Number of ch0 cuts to check for id/duration pairing before loading batches.",
-    )
-    parser.add_argument(
-        "--duration-tol",
-        type=float,
-        default=0.05,
-        help="Warn when paired cuts have duration difference larger than this many seconds.",
-    )
-    parser.add_argument(
-        "--skip-pair-check",
-        type=str2bool,
-        default=False,
-        help="Skip manifest id/duration pairing check.",
-    )
-    return parser
+    cuts = batch.get("cuts")
+    for i in range(min(x.size(0), max_samples)):
+        print(f"\n  [{i}] {batch['ids'][i]}")
+        if cuts:
+            print(f"      recording={cuts[i].recording_id} start={cuts[i].start:.2f} "
+                  f"dur={cuts[i].duration:.2f}")
+        print(f"      frames={batch['input_lens'][i].item()}")
+        for c in (0, 1):
+            print(f"      ch{c} asr_valid={bool(batch['asr_valid'][i, c])} "
+                  f"text={batch['lane_text'][2 * i + c]!r}")
+        if "vad_labels" in batch:
+            vad = batch["vad_labels"][i]
+            vap = batch["vap_labels"][i]
+            # Only trailing padding is removed; -100 inside a cut means "ignore".
+            used = ((vad != -100).any(0) | (vap != -100)).nonzero()
+            length = used[-1].item() + 1 if len(used) else 0
+            print(f"      label frames={length}")
+            for name, row in (("vad ch0", vad[0].long()), ("vad ch1", vad[1].long()), ("vap", vap)):
+                row = row[:length]
+                values, counts = row.unique(return_counts=True)
+                summary = dict(zip(values.tolist(), counts.tolist()))
+                if length > 60:
+                    print(f"      {name}: counts={summary} head={row[:30].tolist()} "
+                          f"tail={row[-30:].tolist()}")
+                else:
+                    print(f"      {name}={row.tolist()}")
 
 
 def main():
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s [%(filename)s:%(lineno)d] %(message)s",
-    )
-    args = get_parser().parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    parser = argparse.ArgumentParser()
+    DualAsrFbankDataModule.add_arguments(parser)
+    parser.add_argument("--split", choices=["train", "dev", "test"], default="dev")
+    parser.add_argument("--num-batches", type=int, default=2)
+    parser.add_argument("--max-samples", type=int, default=4)
+    parser.add_argument("--with-activity", type=str2bool, default=True,
+                        help="Align VAD/VAP labels as in training")
+    args = parser.parse_args()
+    if args.smoothconv_fbank_dir is None:
+        parser.error("--smoothconv-fbank-dir is required")
 
-    if args.manifest_dir_ch0 is None:
-        args.manifest_dir_ch0 = args.manifest_dir
-    if args.manifest_dir_ch1 is None and args.smoothconv_fbank_dir is None:
-        raise ValueError("Please set --manifest-dir-ch1")
-
-    # Make test deterministic and less surprising.
     args.shuffle = False
     args.drop_last = False
     args.enable_spec_aug = False
-    args.enable_musan = False
-    args.concatenate_cuts = False
 
-    if args.smoothconv_fbank_dir is None:
-        check_manifest_files(args)
-    if args.smoothconv_fbank_dir is None and not args.skip_pair_check:
-        filename = SPLIT_TO_FILE[args.split]
-        cuts0 = load_manifest_lazy(args.manifest_dir_ch0 / filename)
-        cuts1 = load_manifest_lazy(args.manifest_dir_ch1 / filename)
-        check_pairing(cuts0, cuts1, args.num_pair_check, args.duration_tol)
+    dm = DualAsrFbankDataModule(args, FRAME_TIMING if args.with_activity else None)
+    if args.split == "train":
+        dl = dm.train_dataloaders(dm.train_cuts())
+    elif args.split == "dev":
+        dl = dm.valid_dataloaders(dm.valid_cuts())
+    else:
+        dl = dm.test_dataloaders(dm.test_cuts())
 
-    check_dataloader(args)
+    for i, batch in enumerate(dl):
+        if i >= args.num_batches:
+            break
+        print(f"\n===== batch {i} =====")
+        show_batch(batch, args.max_samples)
 
 
 if __name__ == "__main__":

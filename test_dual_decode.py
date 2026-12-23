@@ -1,4 +1,4 @@
-"""CPU checks for checkpoint loading, dual ASR/turn predictions and streaming."""
+"""CPU checks for checkpoint loading, dual ASR predictions and streaming."""
 import json
 import tempfile
 import unittest
@@ -24,7 +24,6 @@ def small_model(name="zipformer", raw=False, causal=True, position="relative"):
         "--positional-embedding", position, *extra,
     ])))
     p.update(feature_dim=80, feature_grad_mult=0.1, blank_id=0, vocab_size=5000, lang_type="bpe", lang=Path("dataprocessing/bpe"),
-             turn_label_names=["backchannel", "complete", "incomplete", "wait"],
              use_raw_wav=raw, feature_enc_layers=[(8, 10, 5)] + [(8, 3, 2)] * 4 + [(8, 2, 2)] * 2)
     return offline.get_model(p).eval(), p
 
@@ -69,8 +68,7 @@ class TestDualDecode(unittest.TestCase):
                 output = root / "predictions.jsonl"
                 final = json.loads(output.read_text(encoding="utf8"))
                 self.assertEqual(len(final["lanes"]), 2)
-                self.assertEqual(set(final["lanes"][0]["turn_probabilities"]),
-                                 set(params.turn_label_names))
+                self.assertEqual(set(final["lanes"][0]), {"text", "plain_text", "turns"})
                 offline.run(streaming.get_parser().parse_args(argv), streaming.decode_batch, "streaming")
                 results = [json.loads(line) for line in output.read_text(encoding="utf8").splitlines()]
                 self.assertTrue(results[-1]["final"])
@@ -78,12 +76,14 @@ class TestDualDecode(unittest.TestCase):
                 self.assertFalse(any(r["final"] for r in results[:-1]))
                 if raw or not causal:
                     for got, want in zip(results[-1]["lanes"], final["lanes"]):
-                        self.assertEqual((got["text"], got["turn"]), (want["text"], want["turn"]))
+                        self.assertEqual(got["text"], want["text"])
 
     def test_cer(self):
         self.assertEqual(offline.edit_distance(["a", "b", "c"], ["b", "z"]), 2)
         self.assertEqual(offline.edit_error_counts("abc", "bz"), (2, 0, 1, 1))
         self.assertEqual(offline.edit_error_counts("你好", "你 好"), (0, 0, 0, 0))
+        self.assertEqual(offline.split_tags("好<complete>嗯<backchannel>啊<seg>"),
+                         ("好嗯啊", ["complete", "backchannel", "seg"]))
 
 
 if __name__ == "__main__":

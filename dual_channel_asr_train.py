@@ -1,10 +1,11 @@
-"""Train two-lane ASR with turn, boundary, VAD and VAP heads from paired SmoothConv inputs.
+"""Train two-lane ASR with VAD and VAP heads on aligned SmoothConv windows.
 
 Run scripts/dual_channel_asr_train.sh or pass --smoothconv-fbank-dir and --lang
 directly. Each physical channel is decoded as its own lane after a causal
-cross-channel interaction. With utterance cuts only the target lane has a
-transcript, and its segment end (last frame) carries the boundary and turn
-labels. VAD/VAP losses are used when the batch provides frame labels.
+cross-channel interaction. Each lane transcript concatenates the segments in
+the window, each followed by a turn tag token (<complete>, <seg>, ...), so
+segment ends and turns are predicted by the ASR head. A lane with a segment
+cut by the window edge has no ASR loss. VAD/VAP use frame labels.
 ASR uses RNN-T by default; --use-ctc true enables CTC, and --use-transducer
 false selects CTC alone.
 """
@@ -14,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import json
 import logging
 from pathlib import Path
 from shutil import copyfile
@@ -189,14 +189,8 @@ def add_model_arguments(parser: argparse.ArgumentParser):
                         help="Encoder frames per long-context block (5 -> 5 Hz); 0 disables it.")
     parser.add_argument("--long-context-blocks", type=int, default=150,
                         help="Long-context history in blocks (150 = 30 s at 5 Hz).")
-    parser.add_argument("--boundary-loss-scale", type=float, default=0.2)
     parser.add_argument("--vad-loss-scale", type=float, default=0.2)
     parser.add_argument("--vap-loss-scale", type=float, default=0.3)
-
-    parser.add_argument("--turn-labels", type=Path,
-                        help="Turn mapping JSON, defaults to the parent of the Fbank directory")
-    parser.add_argument("--turn-loss-scale", type=float, default=1.0)
-    parser.add_argument("--max-cut-duration", type=float, default=30.0)
 
 
 def get_parser():
@@ -536,7 +530,6 @@ def get_model(params: AttributeDict) -> nn.Module:
         vocab_size=params.vocab_size,
         use_transducer=params.use_transducer,
         use_ctc=params.use_ctc,
-        num_turn_states=len(params.turn_label_names),
         interaction_layers=params.interaction_layers,
         interaction_heads=params.interaction_heads,
         interaction_left_context=params.interaction_left_context,
@@ -691,7 +684,7 @@ def compute_loss(
       params:
         Parameters for training. See :func:`get_params`.
       model:
-        The dual-channel ASR and turn model.
+        The dual-channel ASR model.
       batch:
         A batch of data. See `lhotse.dataset.K2SpeechRecognitionDataset()`
         for the content in it.
@@ -708,19 +701,9 @@ def compute_loss(
     if features.ndim != expected_ndim or features.size(1) != 2:
         raise ValueError(f"Expected paired {expected_ndim}D inputs, got {features.shape}")
     feature_lens = batch["input_lens"].to(device)
-    turn_ids = batch["turn_label_id"].to(device)
-    target_lane = torch.nn.functional.one_hot(
-        batch["target_channel"].to(device, torch.long), 2).bool()  # (B, 2)
-    asr_valid = target_lane & batch["asr_valid"].to(device).bool()[:, None]
-    texts = batch["supervisions"]["text"]
-    # One transcript per lane (b0c0, b0c1, ...); the partner lane is unknown.
-    lane_texts = []
-    for text, valid, channel in zip(texts, batch["asr_valid"].tolist(),
-                                    batch["target_channel"].tolist()):
-        pair = ["", ""]
-        pair[channel] = text if valid else ""
-        lane_texts += pair
-    y = k2.RaggedTensor(sp.encode(lane_texts, out_type=int))
+    asr_valid = batch["asr_valid"].to(device).bool()  # (B, 2)
+    # One tagged transcript per lane, ordered b0c0, b0c1, ...
+    y = k2.RaggedTensor(sp.encode(batch["lane_text"], out_type=int))
     batch_idx_train = params.batch_idx_train
     warm_step = params.warm_step
 
@@ -739,21 +722,17 @@ def compute_loss(
             lm_scale=params.lm_scale,
             asr_valid=asr_valid,
             encoder_aux_loss_scale=aux_scale,
-            end_mask=target_lane,
-            end_turn=torch.where(target_lane, turn_ids[:, None], -100),
             vad_labels=batch.get("vad_labels"),
             vap_labels=batch.get("vap_labels"),
         )
         simple_loss = outputs["simple_loss"]
         pruned_loss = outputs["pruned_loss"]
         ctc_loss = outputs["ctc_loss"]
-        turn_loss = outputs["turn_loss"]
 
         # Frame losses are means over valid labels; scale them per pair to
         # match the summed sequence losses.
-        loss = params.turn_loss_scale * turn_loss + features.size(0) * (
-            params.boundary_loss_scale * outputs["boundary_loss"]
-            + params.vad_loss_scale * outputs["vad_loss"]
+        loss = features.size(0) * (
+            params.vad_loss_scale * outputs["vad_loss"]
             + params.vap_loss_scale * outputs["vap_loss"]
         )
 
@@ -792,10 +771,7 @@ def compute_loss(
     if params.use_ctc:
         info["ctc_loss"] = ctc_loss.detach().cpu().item()
 
-    info["turn_loss"] = turn_loss.detach().item()
-    info["turn_count"] = outputs["turn_count"]
-    info["turn_correct"] = outputs["turn_correct"]
-    for name in ("boundary_loss", "vad_loss", "vap_loss"):
+    for name in ("vad_loss", "vap_loss"):
         info[name] = outputs[name].detach().item() * features.size(0)
     info["asr_count"] = outputs["asr_count"]
     return loss, info
@@ -827,11 +803,6 @@ def compute_validation_loss(
     if world_size > 1:
         tot_loss.reduce(next(model.parameters()).device)
 
-    if tot_loss["turn_count"]:
-        logging.info("Validation turn accuracy %.2f%% (%d/%d), mean turn loss %.4f",
-                     100 * tot_loss["turn_correct"] / tot_loss["turn_count"],
-                     tot_loss["turn_correct"], tot_loss["turn_count"],
-                     tot_loss["turn_loss"] / tot_loss["turn_count"])
     loss_value = tot_loss["loss"] / tot_loss["frames"]
     if loss_value < params.best_valid_loss:
         params.best_valid_epoch = params.cur_epoch
@@ -850,7 +821,7 @@ def train_one_epoch(
     valid_dl: torch.utils.data.DataLoader,
     scaler: GradScaler,
     model_avg: Optional[nn.Module] = None,
-    tb_writer: Optional[SummaryWriter] = None,
+    tb_writer: Optional[Any] = None,
     world_size: int = 1,
     rank: int = 0,
 ) -> None:
@@ -913,7 +884,7 @@ def train_one_epoch(
             set_batch_count(model, get_adjusted_batch_count(params))
 
         params.batch_idx_train += 1
-        batch_size = len(batch["supervisions"]["text"])
+        batch_size = batch["inputs"].size(0)
 
         try:
             with torch.amp.autocast(enabled=params.use_fp16, device_type='cuda'):
@@ -1056,25 +1027,6 @@ def train_one_epoch(
         params.best_train_loss = params.train_loss
 
 
-def load_turn_label_names(path: Path):
-    labels = json.loads(path.read_text(encoding="utf-8"))
-    if not labels or sorted(labels.values()) != list(range(len(labels))):
-        raise ValueError(f"Expected contiguous turn IDs in {path}")
-    return sorted(labels, key=labels.__getitem__)
-
-
-def filter_training_pairs(pair, max_duration):
-    targets, partners = pair
-    targets = targets.filter(
-        lambda cut: cut.duration <= max_duration
-        and (cut.custom["asr_valid"] or cut.custom["turn_label_present"])
-    )
-    ids = {cut.id for cut in targets}
-    if not ids:
-        raise ValueError("No trainable pairs after applying duration and label filters")
-    return targets, partners.filter(lambda cut: cut.id in ids)
-
-
 def activity_frame_timing(params):
     """Return the first frontend observation end and output stride in seconds."""
     if params.use_raw_wav:
@@ -1094,8 +1046,8 @@ def activity_frame_timing(params):
 
 
 @torch.inference_mode()
-def predict_batch(model, sp, batch, turn_label_names):
-    """Decode both lanes; the turn is read at each lane's last frame."""
+def predict_batch(model, sp, batch):
+    """Decode both lanes; turns appear as tag tokens in the text."""
     device = next(model.parameters()).device
     out = model.encode_for_inference(
         batch["inputs"].to(device), batch["input_lens"].to(device)
@@ -1113,14 +1065,8 @@ def predict_batch(model, sp, batch, turn_label_names):
             [token for token in path[:length].unique_consecutive().tolist() if token != blank_id]
             for path, length in zip(paths, lengths.tolist())
         ]
-    last = (out["lengths"] - 1)[:, None, None, None].expand(-1, 2, 1, out["turn_logits"].size(-1))
-    logits = out["turn_logits"].gather(2, last).squeeze(2)  # (B, 2, S)
     texts = sp.decode(token_ids)
-    return {
-        "text": [texts[i:i + 2] for i in range(0, len(texts), 2)],
-        "turn": [[turn_label_names[i] for i in pair] for pair in logits.argmax(-1).tolist()],
-        "turn_logits": logits,
-    }
+    return {"text": [texts[i:i + 2] for i in range(0, len(texts), 2)]}
 
 
 def run(rank, world_size, args):
@@ -1143,9 +1089,6 @@ def run(rank, world_size, args):
         params.subsampling_factor = 2
         for _, _, stride in params.feature_enc_layers:
             params.subsampling_factor *= stride
-    params.turn_label_names = load_turn_label_names(
-        args.turn_labels or args.smoothconv_fbank_dir.parent / "turn_labels.json"
-    )
 
     fix_random_seed(params.seed)
     if world_size > 1:
@@ -1230,11 +1173,11 @@ def run(rank, world_size, args):
         register_inf_check_hooks(model)
 
     corpus = DualAsrFbankDataModule(args, activity_frame_timing(params))
-    train_cuts = filter_training_pairs(corpus.train_cuts(), params.max_cut_duration)
+    train_cuts = corpus.train_cuts()
 
     # The eager paired cuts support epoch checkpointing without sampler state.
     train_dl = corpus.train_dataloaders(train_cuts)
-    valid_cuts = filter_training_pairs(corpus.valid_cuts(), params.max_cut_duration)
+    valid_cuts = corpus.valid_cuts()
     valid_dl = corpus.valid_dataloaders(valid_cuts)
 
     if not params.print_diagnostics:
@@ -1320,12 +1263,12 @@ def display_and_save_batch(
     logging.info(f"Saving batch to {filename}")
     torch.save(batch, filename)
 
-    supervisions = batch["supervisions"]
+    supervisions = batch["lane_text"]
     features = batch["inputs"]
 
     logging.info(f"features shape: {features.shape}")
 
-    y = sp.encode(supervisions["text"], out_type=int)
+    y = sp.encode(supervisions, out_type=int)
     num_tokens = sum(len(i) for i in y)
     logging.info(f"num tokens: {num_tokens}")
 
@@ -1399,8 +1342,6 @@ def main():
     args.encoder_embed_type = frontend
     if args.start_batch:
         parser.error("SmoothConv paired cuts support resume from --start-epoch only")
-    if args.max_cut_duration <= 0 or args.turn_loss_scale <= 0:
-        parser.error("--max-cut-duration and --turn-loss-scale must be positive")
 
     world_size = args.world_size
     assert world_size >= 1

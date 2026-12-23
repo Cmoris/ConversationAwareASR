@@ -3,7 +3,7 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 python dual_channel_asr_train.py \
-  --world-size "${WORLD_SIZE:-1}" \
+  --world-size 1 \
   --num-epochs 60 \
   --start-epoch 1 \
   --use-fp16 false \
@@ -17,6 +17,10 @@ python dual_channel_asr_train.py \
   --encoder-type zipformer \
   --use-raw-wav false \
   --positional-embedding relative \
+  --num-encoder-layers 2,2,4,5,4,2 \
+  --encoder-dim 192,256,512,768,512,256 \
+  --feedforward-dim 512,768,1536,2048,1536,768 \
+  --encoder-unmasked-dim 192,192,256,320,256,192 \
   --use-local-context true \
   --use-long-context true \
   --interaction-layers 4 \
@@ -24,7 +28,8 @@ python dual_channel_asr_train.py \
   --interaction-left-context 200 \
   --long-context-pool 5 \
   --long-context-blocks 150 \
-  --boundary-loss-scale 0.2 \
+  --window-duration 20 \
+  --window-hop 10 \
+  --window-snap 2 \
   --vad-loss-scale 0.2 \
-  --vap-loss-scale 0.3 \
-  "$@"
+  --vap-loss-scale 0.3

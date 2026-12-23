@@ -146,7 +146,6 @@ class DualAsrModelFbank(nn.Module):
         use_transducer: bool = True,
         use_ctc: bool = False,
         use_attention_decoder: bool = False,
-        num_turn_states: int = 4,
         dropout: float = 0.1,
         interaction_layers: int = 4,
         interaction_heads: int = 4,
@@ -166,9 +165,9 @@ class DualAsrModelFbank(nn.Module):
         use_long_context switch the two branches off for ablations; with
         both off the lanes do not see each other. Every head below is
         shared by both lanes:
-          - ASR (RNN-T and/or CTC): one transcript per lane.
-          - Boundary (B, 2, U): segment end probability per lane.
-          - Turn (B, 2, U, S): turn state, trained only at segment ends.
+          - ASR (RNN-T and/or CTC): one transcript per lane. Each segment
+            ends with a turn tag token, so segment ends and turns are
+            decoded as part of the transcript.
           - VAD (B, 2, U): current speech activity per lane.
           - VAP (B, U, 256): future activity of both lanes.
         Floor is not predicted; it is reduced from the per-lane events.
@@ -269,8 +268,6 @@ class DualAsrModelFbank(nn.Module):
                 nn.Linear(encoder_dim, out_dim),
             )
 
-        self.boundary_head = head(encoder_dim, 1)
-        self.turn_head = head(encoder_dim, num_turn_states)
         self.vad_head = head(encoder_dim, 1)
         # VAP reads both lanes in physical order; swap the label nibbles
         # together with the channels.
@@ -428,6 +425,10 @@ class DualAsrModelFbank(nn.Module):
 
         # sos_y_padded: [B, S + 1], start with SOS.
         sos_y_padded = sos_y.pad(mode="constant", padding_value=blank_id)
+        # A batch of only empty targets gives S = 0, and k2 pruning then needs
+        # S >= 1. Pad one column; boundary keeps the true lengths.
+        if sos_y_padded.size(1) < 2:
+            sos_y_padded = nn.functional.pad(sos_y_padded, (0, 1), value=blank_id)
 
         # decoder_out: [B, S + 1, decoder_dim]
         decoder_out = self.decoder(sos_y_padded)
@@ -435,6 +436,8 @@ class DualAsrModelFbank(nn.Module):
         # Note: y does not start with SOS
         # y_padded : [B, S]
         y_padded = y.pad(mode="constant", padding_value=0)
+        if y_padded.size(1) < 1:
+            y_padded = nn.functional.pad(y_padded, (0, 1), value=0)
 
         y_padded = y_padded.to(torch.int64)
         boundary = torch.zeros(
@@ -508,7 +511,6 @@ class DualAsrModelFbank(nn.Module):
           lengths: (B,) valid frames, shared by both lanes.
         Returns a dict with
           encoder_out (B, 2, U, C) for the shared ASR heads, lengths (B,),
-          boundary_logits (B, 2, U), turn_logits (B, 2, U, S),
           vad_logits (B, 2, U), vap_logits (B, U, 256).
         """
         padding = make_pad_mask(lengths, lanes.size(2)).to(lanes.device)
@@ -520,8 +522,6 @@ class DualAsrModelFbank(nn.Module):
         return {
             "encoder_out": z,
             "lengths": lengths,
-            "boundary_logits": self.boundary_head(z).squeeze(-1),
-            "turn_logits": self.turn_head(z),
             "vad_logits": self.vad_head(z).squeeze(-1),
             "vap_logits": self.vap_head(torch.cat([z[:, 0], z[:, 1]], dim=-1)),
         }
@@ -555,27 +555,19 @@ class DualAsrModelFbank(nn.Module):
         time_warp_factor: Optional[int] = 80,
         asr_valid: Optional[torch.Tensor] = None,
         encoder_aux_loss_scale: float = 0.0,
-        end_mask: Optional[torch.Tensor] = None,
-        end_turn: Optional[torch.Tensor] = None,
-        boundary_labels: Optional[torch.Tensor] = None,
-        turn_labels: Optional[torch.Tensor] = None,
         vad_labels: Optional[torch.Tensor] = None,
         vap_labels: Optional[torch.Tensor] = None,
     ) -> dict:
         """
         Args:
           x: (B, 2, T, F) inputs, x_lens: (B,).
-          y: ragged transcripts with 2B rows ordered b0c0, b0c1, ...
-          asr_valid: (B, 2) lanes whose transcript is reliable.
-          end_mask: (B, 2) lanes with a segment ending at their last valid
-            frame (utterance cuts). Boundary is 1 there and 0 on the
-            earlier frames of that lane; other lanes are masked.
-          end_turn: (B, 2) turn class of that segment, -100 unknown.
-          boundary_labels, turn_labels, vad_labels: (B, 2, U) and
-          vap_labels: (B, U) frame labels at the encoder frame rate with
-            -100 ignored; they override end_mask/end_turn when given.
-        Returns a dict of losses (ASR and turn summed, boundary/VAD/VAP
-        averaged over valid labels) and counters.
+          y: ragged transcripts with 2B rows ordered b0c0, b0c1, ...; a valid
+            lane may have an empty transcript (no speech in the window).
+          asr_valid: (B, 2) lanes whose transcript is complete.
+          vad_labels: (B, 2, U) and vap_labels: (B, U) frame labels at the
+            encoder frame rate with -100 ignored.
+        Returns a dict of losses (ASR summed, VAD/VAP averaged over valid
+        labels) and counters.
         """
         x, x_lens = self._prepare_encoder_input(x, x_lens)
         assert x.ndim == 3, x.shape
@@ -585,8 +577,7 @@ class DualAsrModelFbank(nn.Module):
         assert x.size(0) == x_lens.size(0) == y.dim0, (x.shape, x_lens.shape, y.dim0)
 
         device = x.device
-        lane_labels = [asr_valid, end_mask, end_turn, boundary_labels, turn_labels,
-                       vad_labels, vap_labels]
+        lane_labels = [asr_valid, vad_labels, vap_labels]
 
         if use_cr_ctc:
             assert self.use_ctc
@@ -606,27 +597,16 @@ class DualAsrModelFbank(nn.Module):
             x_lens = x_lens.repeat(2)
             y = k2.ragged.cat([y, y], axis=0)
             lane_labels = [None if t is None else torch.cat([t, t]) for t in lane_labels]
-        (asr_valid, end_mask, end_turn, boundary_labels, turn_labels,
-         vad_labels, vap_labels) = [None if t is None else t.to(device) for t in lane_labels]
+        asr_valid, vad_labels, vap_labels = [
+            None if t is None else t.to(device) for t in lane_labels]
 
         encoder_out, encoder_out_lens = self.forward_encoder(x, x_lens, encoder_aux_loss_scale)
         lengths = encoder_out_lens[::2]
         out = self.forward_dialogue(encoder_out.unflatten(0, (-1, 2)), lengths)
         encoder_frames = lengths.sum()
-        batch, frames = lengths.numel(), out["encoder_out"].size(2)
+        frames = out["encoder_out"].size(2)
         valid = ~make_pad_mask(lengths, frames).to(device)
         valid = valid[:, None, :].expand(-1, 2, -1)  # (B, 2, U)
-
-        if end_mask is not None and boundary_labels is None:
-            end_mask = end_mask.bool()
-            boundary_labels = torch.full((batch, 2, frames), -100.0, device=device)
-            boundary_labels.masked_fill_(end_mask[..., None] & valid, 0.0)
-            b, c = end_mask.nonzero(as_tuple=True)
-            last = lengths[b] - 1
-            boundary_labels[b, c, last] = 1.0
-            if end_turn is not None and turn_labels is None:
-                turn_labels = torch.full((batch, 2, frames), -100, device=device, dtype=torch.long)
-                turn_labels[b, c, last] = end_turn[b, c].long()
 
         def masked(labels):
             if labels is None:
@@ -643,24 +623,12 @@ class DualAsrModelFbank(nn.Module):
             return F.binary_cross_entropy_with_logits(
                 logits[keep].float(), labels[keep].float(), reduction="mean")
 
-        boundary_labels, turn_labels, vad_labels, vap_labels = map(
-            masked, (boundary_labels, turn_labels, vad_labels, vap_labels))
-        boundary_loss = bce(out["boundary_logits"], boundary_labels)
+        vad_labels, vap_labels = map(masked, (vad_labels, vap_labels))
         vad_loss = bce(out["vad_logits"], vad_labels)
         vap_loss = out["vap_logits"].sum() * 0.0
         if vap_labels is not None and (vap_labels != -100).any():
             vap_loss = F.cross_entropy(out["vap_logits"].float().flatten(0, 1),
                                        vap_labels.long().flatten(), ignore_index=-100)
-        turn_loss = out["turn_logits"].sum() * 0.0
-        turn_count = turn_correct = 0
-        if turn_labels is not None:
-            keep = turn_labels != -100
-            turn_count = int(keep.sum())
-            if turn_count:
-                logits = out["turn_logits"][keep].float()
-                targets = turn_labels[keep].long()
-                turn_loss = F.cross_entropy(logits, targets, reduction="sum")
-                turn_correct = int((logits.argmax(-1) == targets).sum())
 
         encoder_out = out["encoder_out"].flatten(0, 1)
         encoder_out_lens = lengths.repeat_interleave(2)
@@ -674,8 +642,7 @@ class DualAsrModelFbank(nn.Module):
                 padded = y.pad(mode="constant", padding_value=-1).to(device)
                 repeated = (padded[:, 1:] == padded[:, :-1]) & (padded[:, 1:] >= 0)
                 required_frames = required_frames + repeated.sum(dim=1)
-            keep = asr_valid.bool() & (y_lens.to(device) > 0)
-            keep &= encoder_out_lens >= required_frames
+            keep = asr_valid.bool() & (encoder_out_lens >= required_frames)
             indices = keep.nonzero(as_tuple=True)[0]
             encoder_out = encoder_out.index_select(0, indices)
             encoder_out_lens = encoder_out_lens.index_select(0, indices)
@@ -744,12 +711,8 @@ class DualAsrModelFbank(nn.Module):
             "ctc_loss": ctc_loss,
             "attention_decoder_loss": attention_decoder_loss,
             "cr_loss": cr_loss,
-            "turn_loss": turn_loss,
-            "boundary_loss": boundary_loss,
             "vad_loss": vad_loss,
             "vap_loss": vap_loss,
-            "turn_count": turn_count,
-            "turn_correct": turn_correct,
             "asr_count": asr_count,
             "encoder_frames": encoder_frames,
         }

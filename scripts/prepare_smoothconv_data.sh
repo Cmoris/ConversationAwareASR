@@ -31,4 +31,9 @@ python -m dataprocessing.train_bpe_model \
   --transcript "$LANG_DIR/train_text.txt" \
   --model-type bpe \
   --vocab-size 5000 \
-  --user-defined-symbol '<pause>'
+  --user-defined-symbol '<pause>' \
+  --user-defined-symbol '<backchannel>' \
+  --user-defined-symbol '<complete>' \
+  --user-defined-symbol '<incomplete>' \
+  --user-defined-symbol '<wait>' \
+  --user-defined-symbol '<seg>'

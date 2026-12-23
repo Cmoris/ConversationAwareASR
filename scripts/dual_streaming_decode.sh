@@ -11,7 +11,7 @@ python dual_streaming_decode.py \
   --smoothconv-fbank-dir dataprocessing/smoothconv_cuts/fbank \
   --split test \
   --max-duration 60 \
-  --decoding-method ctc \
+  --decoding-method greedy_search \
   --chunk-size 2 \
   --left-context-frames 256 \
   --stream-mode auto \

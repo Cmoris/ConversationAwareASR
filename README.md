@@ -315,14 +315,14 @@ python dual_decode.py --exp-dir zipformer/exp --epoch 30 --avg 5 --split test
 python dual_decode.py --checkpoint zipformer/exp/best-valid-loss.pt --wav example.wav
 
 # 方案 C，按完整会话增量确认事件
-python dual_streaming_decode.py --exp-dir zapformer_smooth/exp_floor --split test --decoding-method ctc
+python dual_streaming_decode.py --exp-dir zapformer_smooth/exp_floor --split test --decoding-method greedy_search
 ```
 
 RNN-T 支持 `greedy_search` 和 `modified_beam_search`，训练过 CTC 头时也可用 `--decoding-method ctc`。两轨分别解码，`lanes` 按物理通道给出每轨带标记的转写，并拆出去掉标记的文本和标记序列。
 
 离线解码按窗口进行。流式解码默认连续回放每条完整录音，`--no-continuous` 可改用窗口。Fbank 路径默认读取检查点中的配置，可通过 `--smoothconv-fbank-dir` 覆盖，VAD 清单目录可用 `--activity-manifest-dir` 指定。
 
-方案 C 的训练脚本使用严格因果的 Fbank Zapformer 和 CTC。每次声学更新消耗两个 50 Hz 帧，整个声学块在同一个 40 ms 决策点结束。单文件模式以 80 ms 读取 16 kHz 双轨 WAV，首个模型决策的声学观察点为 117.5 ms。前端、声学编码器、两级跨轨交互和 CTC 折叠按会话保留状态。现有非因果、原始波形和 Beam 解码可继续用于转写预览。旧检查点若没有边界头，需要训练带边界头的新检查点以确认事件。
+方案 C 的训练脚本使用严格因果的 Fbank Zapformer 和 RNN-T，流式解码默认用 greedy search。每次声学更新消耗两个 50 Hz 帧，整个声学块在同一个 40 ms 决策点结束。单文件模式以 80 ms 读取 16 kHz 双轨 WAV，首个模型决策的声学观察点为 117.5 ms。前端、声学编码器、两级跨轨交互和 RNN-T 解码器按会话保留状态。CTC 仍可显式启用。现有非因果、原始波形和 Beam 解码可继续用于转写预览。旧检查点若没有边界头，需要训练带边界头的新检查点以确认事件。
 
 流式结果的 `events` 只包含本次确认的事件。事件含 `speaker`、`turn_state`、`end_ms`、`floor_holder` 和 `asr_delta`。`tag_frame_ms` 是标记的编码器帧时刻，`tag_emitted_ms` 是标记所在的包可用时刻，`emitted_ms` 是确认事件的输出时刻，三者共用音频时钟。按声学结束点归约，附和只发事件，实质发言才提交正文。用 `--boundary-threshold` 和 `--turn-match-ms` 调边界阈值和配对窗口，默认分别为 0.5 和 200 ms。`--final-only` 在最后一行汇总已确认事件。
 

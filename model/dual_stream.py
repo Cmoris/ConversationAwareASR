@@ -124,7 +124,9 @@ class StreamRecognition:
 class StrictStreamingSession:
     """Push audio packets into one causal Zapformer session on a 40 ms output grid."""
 
-    def __init__(self, model, tokenizer, params, method="ctc", **event_options):
+    def __init__(self, model, tokenizer, params, method=None, **event_options):
+        if method is None:
+            method = "greedy_search" if model.use_transducer else "ctc"
         if not params.get("strict_streaming") or method not in ("ctc", "greedy_search"):
             raise ValueError("A strict checkpoint and an incremental decoder are required")
         self.model = model

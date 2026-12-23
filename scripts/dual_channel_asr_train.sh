@@ -19,8 +19,8 @@ python dual_channel_asr_train.py \
   --strict-streaming true \
   --chunk-size 2 \
   --left-context-frames 256 \
-  --use-transducer false \
-  --use-ctc true \
+  --use-transducer true \
+  --use-ctc false \
   --positional-embedding relative \
   --num-encoder-layers 3,3,3,3 \
   --downsampling-factor 1,2,2,2 \

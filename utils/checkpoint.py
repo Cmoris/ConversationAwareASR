@@ -19,8 +19,10 @@
 import glob
 import logging
 import os
+import pickle
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Union
 
 import torch
@@ -33,6 +35,26 @@ from torch.optim import Optimizer
 # use duck typing for LRScheduler since we have different possibilities, see
 # our class LRScheduler.
 LRSchedulerType = object
+
+
+class CheckpointUnpickler(pickle.Unpickler):
+    def find_class(self, module, name):
+        if module == "pathlib":
+            if name == "WindowsPath" and os.name != "nt":
+                return PureWindowsPath
+            if name == "PosixPath" and os.name == "nt":
+                return PurePosixPath
+        return super().find_class(module, name)
+
+
+def read_checkpoint(filename, map_location="cpu"):
+    """Read a trusted checkpoint, including path metadata saved on another OS."""
+    pickle_module = SimpleNamespace(
+        __name__=__name__, Unpickler=CheckpointUnpickler,
+        load=lambda stream, **kwargs: CheckpointUnpickler(stream, **kwargs).load(),
+    )
+    return torch.load(filename, map_location=map_location, weights_only=False,
+                      pickle_module=pickle_module)
 
 
 def save_checkpoint(
@@ -109,7 +131,7 @@ def load_checkpoint(
     TODO: document it
     """
     logging.info(f"Loading checkpoint from {filename}")
-    checkpoint = torch.load(filename, map_location="cpu", weights_only=False)
+    checkpoint = read_checkpoint(filename)
 
     if next(iter(checkpoint["model"])).startswith("module."):
         logging.info("Loading checkpoint saved by DDP")
@@ -162,7 +184,7 @@ def average_checkpoints(
     """
     n = len(filenames)
 
-    avg = torch.load(filenames[0], map_location=device, weights_only=False)["model"]
+    avg = read_checkpoint(filenames[0], map_location=device)["model"]
 
     # Identify shared parameters. Two parameters are said to be shared
     # if they have the same data_ptr
@@ -177,9 +199,7 @@ def average_checkpoints(
     uniqued_names = list(uniqued.values())
 
     for i in range(1, n):
-        state_dict = torch.load(filenames[i], map_location=device, weights_only=False)[
-            "model"
-        ]
+        state_dict = read_checkpoint(filenames[i], map_location=device)["model"]
         for k in uniqued_names:
             avg[k] += state_dict[k]
 
@@ -422,10 +442,8 @@ def average_checkpoints_with_averaged_model(
       device:
         Move checkpoints to this device before averaging.
     """
-    state_dict_start = torch.load(
-        filename_start, map_location=device, weights_only=False
-    )
-    state_dict_end = torch.load(filename_end, map_location=device, weights_only=False)
+    state_dict_start = read_checkpoint(filename_start, map_location=device)
+    state_dict_end = read_checkpoint(filename_end, map_location=device)
 
     average_period = state_dict_start["average_period"]
 

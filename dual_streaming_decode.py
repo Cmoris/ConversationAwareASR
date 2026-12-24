@@ -15,6 +15,8 @@ def get_parser():
     parser.description = __doc__
     parser.add_argument("--stream-mode", choices=["auto", "cached", "prefix"], default="auto")
     parser.add_argument("--final-only", action="store_true", help="Skip intermediate predictions")
+    parser.add_argument("--print-transcripts", action="store_true",
+                        help="Print each final dataset prediction JSON line to stdout")
     parser.add_argument("--continuous", action=BooleanOptionalAction, default=True,
                         help="Replay complete recordings from a dataset split")
     parser.add_argument("--turn-match-ms", type=int, default=200)

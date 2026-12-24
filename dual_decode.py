@@ -11,7 +11,7 @@ import argparse
 import json
 import logging
 import re
-from pathlib import Path
+from pathlib import Path, PurePath
 
 import torch
 from lhotse import Fbank, FbankConfig, Recording
@@ -23,7 +23,9 @@ from data.tokenizer import Tokenizer
 from dataprocessing.preparedata import LANE_TAGS
 from dual_channel_asr_train import get_model, get_parser as training_parser
 from model.beam_search import greedy_search_batch, modified_beam_search
-from utils.checkpoint import average_checkpoints, average_checkpoints_with_averaged_model
+from utils.checkpoint import (
+    average_checkpoints, average_checkpoints_with_averaged_model, read_checkpoint,
+)
 from model.encoders import resolve_encoder_defaults
 from utils.utils import AttributeDict, str2bool
 
@@ -80,10 +82,14 @@ def select_checkpoint(args):
     return args.exp_dir / f"epoch-{args.epoch}.pt"
 
 
+def configured_path(value):
+    return Path(value.as_posix() if isinstance(value, PurePath) else value)
+
+
 def load_model(args):
     path = select_checkpoint(args)
     logging.info("Loading %s", path)
-    saved = torch.load(path, map_location="cpu", weights_only=False)
+    saved = read_checkpoint(path)
     if "model" not in saved:
         raise ValueError("Expected a dual_channel_asr_train.py checkpoint")
     weights = saved.pop("model")
@@ -116,7 +122,9 @@ def load_model(args):
         factors = [int(d) for d in str(params.downsampling_factor).split(",")]
         if any(int(params.chunk_size) % d for d in factors + [2]):
             raise ValueError("Chunk size must be divisible by 2 and all encoder stack factors")
-    lang = args.lang or Path(params.get("lang") or "dataprocessing/bpe")
+    lang = args.lang or configured_path(params.get("lang") or "dataprocessing/bpe")
+    if not lang.is_dir():
+        raise FileNotFoundError(f"Tokenizer directory {lang} does not exist; set --lang to its local path")
     sp = Tokenizer.load(lang, args.lang_type or params.get("lang_type") or "bpe")
     if sp.get_piece_size() != params.vocab_size or sp.piece_to_id("<blk>") != params.blank_id:
         raise ValueError("Tokenizer size or blank ID differs from the checkpoint")
@@ -156,13 +164,19 @@ def batches(args, params):
     if args.wav:
         yield wav_batch(args, params)
         return
-    root = args.smoothconv_fbank_dir or Path(params.get("smoothconv_fbank_dir")
-                                             or "dataprocessing/smoothconv_cuts/fbank")
-    vad_dir = args.activity_manifest_dir or params.get("activity_manifest_dir") or root.parent
+    root = args.smoothconv_fbank_dir or configured_path(
+        params.get("smoothconv_fbank_dir") or "dataprocessing/smoothconv_cuts/fbank")
+    if not root.is_dir():
+        raise FileNotFoundError(f"Fbank directory {root} does not exist; set --smoothconv-fbank-dir to its local path")
+    saved_vad_dir = None if args.smoothconv_fbank_dir else params.get("activity_manifest_dir")
+    vad_dir = args.activity_manifest_dir or configured_path(saved_vad_dir or root.parent)
+    vad_path = vad_dir / f"vad_{args.split}.jsonl.gz"
+    if not vad_path.is_file():
+        raise FileNotFoundError(f"VAD manifest {vad_path} does not exist; set --activity-manifest-dir")
     window = args.window_duration or params.get("window_duration") or 20.0
     snap = args.window_snap if args.window_snap is not None else params.get("window_snap", 2.0)
     cuts, partners = load_smoothconv_windows(
-        root, args.split, Path(vad_dir) / f"vad_{args.split}.jsonl.gz", None,
+        root, args.split, vad_path, None,
         window, args.window_hop or window, snap,
         whole_recordings=getattr(args, "continuous", False))
     if args.limit:
@@ -295,41 +309,52 @@ def run(args, decoder=decode_batch, mode="offline"):
           f"{args.checkpoint_path.stem}-{suffix}-{args.avg}-{args.decoding_method}-{tag}")
     out.mkdir(parents=True, exist_ok=True)
     total = lanes_scored = reference_chars = character_errors = insertions = deletions = substitutions = 0
+    decoded_lanes = nonempty_text_lanes = 0
     reference_tags = tag_errors = 0
-    with (out / "predictions.jsonl").open("w", encoding="utf8") as f:
+    predictions = out / "predictions.jsonl"
+    logging.info("Writing predictions to %s", predictions.resolve())
+    with predictions.open("w", encoding="utf8", buffering=1 if mode == "streaming" else -1) as f:
         batch_source = getattr(args, "batch_source", batches)
         for batch in batch_source(args, params):
             for i, result in decoder(model, sp, params, args, batch):
                 result["id"] = batch["ids"][i]
                 if result["final"]:
                     total += 1
-                    if "lane_text" in batch:
-                        for c, lane in enumerate(result["lanes"]):
-                            if not batch["asr_valid"][i, c]:
-                                lane["reference"] = None
-                                continue
-                            ref = batch["lane_text"][2 * i + c]
-                            lane["reference"] = ref
-                            ref_plain, ref_turns = split_tags(ref)
-                            lanes_scored += 1
-                            reference_chars += len(cer_units(ref_plain))
-                            errors, I, D, S = edit_error_counts(ref_plain, lane["plain_text"])
-                            character_errors += errors
-                            insertions += I
-                            deletions += D
-                            substitutions += S
-                            reference_tags += len(ref_turns)
-                            tag_errors += edit_distance(ref_turns, lane["turns"])
+                    decoded_lanes += len(result["lanes"])
+                    nonempty_text_lanes += sum(bool(lane["plain_text"].strip())
+                                               for lane in result["lanes"])
+                has_reference = "lane_text" in batch
+                if has_reference or mode == "streaming":
+                    for c, lane in enumerate(result["lanes"]):
+                        ref = (batch["lane_text"][2 * i + c]
+                               if has_reference and batch["asr_valid"][i, c] else None)
+                        lane["reference"] = ref
+                        if not result["final"] or ref is None:
+                            continue
+                        ref_plain, ref_turns = split_tags(ref)
+                        lanes_scored += 1
+                        reference_chars += len(cer_units(ref_plain))
+                        errors, I, D, S = edit_error_counts(ref_plain, lane["plain_text"])
+                        character_errors += errors
+                        insertions += I
+                        deletions += D
+                        substitutions += S
+                        reference_tags += len(ref_turns)
+                        tag_errors += edit_distance(ref_turns, lane["turns"])
                 line = json.dumps(result, ensure_ascii=False)
                 f.write(line + "\n")
-                if args.wav:
+                if args.wav or (getattr(args, "print_transcripts", False) and result["final"]):
                     print(line, flush=True)
-    metrics = dict(windows=total, lanes_scored=lanes_scored, reference_chars=reference_chars,
+    metrics = dict(windows=total, decoded_lanes=decoded_lanes, nonempty_text_lanes=nonempty_text_lanes,
+                   lanes_scored=lanes_scored, reference_chars=reference_chars,
                    character_errors=character_errors, cer_percent=100 * character_errors / reference_chars if reference_chars else None,
                    I=insertions, D=deletions, S=substitutions,
                    reference_tags=reference_tags, tag_errors=tag_errors,
                    tag_error_percent=100 * tag_errors / reference_tags if reference_tags else None)
     (out / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf8")
+    if decoded_lanes and not nonempty_text_lanes:
+        logging.warning("All %d final lanes have empty plain_text for checkpoint %s (%s).",
+                        decoded_lanes, args.checkpoint_path, args.decoding_method)
     logging.info("%s: %s", out, metrics)
     return metrics
 

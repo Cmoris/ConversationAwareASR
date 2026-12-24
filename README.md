@@ -318,6 +318,14 @@ python dual_decode.py --checkpoint zipformer/exp/best-valid-loss.pt --wav exampl
 python dual_streaming_decode.py --exp-dir zapformer_smooth/exp_floor --split test --decoding-method greedy_search
 ```
 
+换机器后可以给 Bash 启动脚本传入本机的检查点、词表和 Fbank 路径。脚本会将每条录音的最终 JSON 打印到终端，逐轨文本在 `lanes[0].text` 和 `lanes[1].text`，正式提交的正文在 `asr_delta`。
+
+```bash
+bash scripts/dual_streaming_decode.sh --checkpoint /path/to/best-valid-loss.pt \
+  --lang dataprocessing/shared_bpe --smoothconv-fbank-dir dataprocessing/duplexconv_cuts/fbank \
+  --split test --limit 1 --final-only
+```
+
 RNN-T 支持 `greedy_search` 和 `modified_beam_search`，训练过 CTC 头时也可用 `--decoding-method ctc`。两轨分别解码，`lanes` 按物理通道给出每轨带标记的转写，并拆出去掉标记的文本和标记序列。
 
 离线解码按窗口进行。流式解码默认连续回放每条完整录音，`--no-continuous` 可改用窗口。Fbank 路径默认读取检查点中的配置，可通过 `--smoothconv-fbank-dir` 覆盖，VAD 清单目录可用 `--activity-manifest-dir` 指定。
@@ -330,7 +338,7 @@ RNN-T 支持 `greedy_search` 和 `modified_beam_search`，训练过 CTC 头时�
 
 | 文件 | 如何读取 |
 |---|---|
-| `predictions.jsonl` | 每行含 `id`、`lanes` 和 `final`。每轨含带标记转写、纯文字和标记序列。严格流式的中间行以 `lanes_are_deltas` 标记本包新增的逐轨转写，末行提供完整逐轨转写。数据集解码的末行提供参考文本。支持事件的流式路径还提供 `events` 和 `asr_delta` |
+| `predictions.jsonl` | 每行含 `id`、`lanes` 和 `final`。每轨含带标记转写、纯文字和标记序列。严格流式的中间行以 `lanes_are_deltas` 标记本包新增的逐轨转写，末行提供完整逐轨转写。流式每行的 `lanes[c].reference` 是该轨完整参考文本。单 WAV 或被屏蔽的轨道为 `null`，CER 和 Turn 标记错误率只在末行计分。支持事件的流式路径还提供 `events` 和 `asr_delta` |
 | `metrics.json` | `windows`、`lanes_scored`；`cer_percent` 在去掉话轮标记的文本上计算，`I`/`D`/`S` 分别为插入、删除、替换字符数；`tag_error_percent` 为标记序列的编辑距离除以参考标记数。无参考时对应指标为 null |
 
 **中文评估注意事项**。CER 按字符逐一计分，并忽略普通空格和全角空格；`<pause>` 不算话轮标记，会按字符计入 CER；标点与其他字符保留。若需要统一标点、数字或特殊标签，请在计算前对参考文本和预测文本进行相同的规范化。

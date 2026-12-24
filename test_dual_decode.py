@@ -1,16 +1,24 @@
 """CPU checks for checkpoint loading, dual ASR predictions and streaming."""
 import json
 import io
+import os
 import tempfile
 import unittest
 import wave
 from contextlib import redirect_stdout
-from pathlib import Path
+from pathlib import Path, PosixPath, WindowsPath
 
 import torch
 
 import dual_decode as offline
 import dual_streaming_decode as streaming
+from data.tokenizer import Tokenizer
+from utils.checkpoint import read_checkpoint
+
+
+class ForeignCheckpointPath:
+    def __reduce__(self):
+        return (PosixPath if os.name == "nt" else WindowsPath), ("dataprocessing", "bpe")
 
 
 def small_model(name="zipformer", raw=False, causal=True, position="relative", strict=False):
@@ -32,6 +40,14 @@ def small_model(name="zipformer", raw=False, causal=True, position="relative", s
 
 
 class TestDualDecode(unittest.TestCase):
+    def test_foreign_checkpoint_paths(self):
+        checkpoint = io.BytesIO()
+        torch.save(dict(lang=ForeignCheckpointPath(), model={"weight": torch.ones(1)}), checkpoint)
+        checkpoint.seek(0)
+        loaded = read_checkpoint(checkpoint)
+        self.assertEqual(offline.configured_path(loaded["lang"]), Path("dataprocessing/bpe"))
+        torch.testing.assert_close(loaded["model"]["weight"], torch.ones(1))
+
     @torch.no_grad()
     def test_cache(self):
         for name in ("zipformer", "zapformer"):
@@ -68,8 +84,15 @@ class TestDualDecode(unittest.TestCase):
                 ("zapformer", True, True, "ctc", False),
                 ("zipformer", False, False, "modified_beam_search", False),
                 ("zapformer", False, True, "ctc", True),
+                ("zapformer", False, True, "greedy_search", True),
             ]:
                 model, params = small_model(name, raw, causal, strict=strict)
+                if strict and method == "greedy_search":
+                    tokenizer = Tokenizer.load(params.lang, params.lang_type)
+                    with torch.no_grad():
+                        model.joiner.output_linear.weight.zero_()
+                        model.joiner.output_linear.bias.zero_()
+                        model.joiner.output_linear.bias[tokenizer.piece_to_id("好")] = 10
                 torch.save(dict(params, model=model.state_dict()), root / "epoch-1.pt")
                 argv = ["--wav", str(wav), "--device", "cpu", "--exp-dir", tmp,
                         "--decoding-method", method,
@@ -80,12 +103,14 @@ class TestDualDecode(unittest.TestCase):
                 final = json.loads(output.read_text(encoding="utf8"))
                 self.assertEqual(len(final["lanes"]), 2)
                 self.assertEqual(set(final["lanes"][0]), {"text", "plain_text", "turns"})
-                with redirect_stdout(io.StringIO()):
+                with redirect_stdout(io.StringIO()) as stdout:
                     offline.run(streaming.get_parser().parse_args(argv), streaming.decode_batch, "streaming")
                 results = [json.loads(line) for line in output.read_text(encoding="utf8").splitlines()]
                 self.assertTrue(results[-1]["final"])
                 self.assertGreater(len(results), 1)
                 self.assertFalse(any(r["final"] for r in results[:-1]))
+                self.assertTrue(all(lane["reference"] is None
+                                    for row in results for lane in row["lanes"]))
                 if raw or not causal or strict:
                     for got, want in zip(results[-1]["lanes"], final["lanes"]):
                         self.assertEqual(got["text"], want["text"])
@@ -93,6 +118,32 @@ class TestDualDecode(unittest.TestCase):
                     self.assertTrue(all(row["stream_mode"] == "strict" for row in results))
                     self.assertTrue(all(row["lanes_are_deltas"] for row in results[:-1]))
                     self.assertEqual(results[-1]["input_samples"], 16100)
+                    if method == "greedy_search":
+                        self.assertIn("好", results[-1]["lanes"][0]["text"])
+                        self.assertEqual(json.loads(stdout.getvalue().splitlines()[-1]), results[-1])
+
+    def test_streaming_dataset_reference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model, params = small_model("zapformer", strict=True)
+            checkpoint = root / "epoch-1.pt"
+            torch.save(dict(params, model=model.state_dict()), checkpoint)
+            batch = dict(ids=["test"], inputs=torch.randn(1, 2, 80, 80),
+                         input_lens=torch.tensor([80]), lane_text=["好<complete>", "嗯"],
+                         asr_valid=torch.tensor([[True, False]]))
+            args = streaming.get_parser().parse_args(
+                ["--checkpoint", str(checkpoint), "--device", "cpu", "--output-dir", tmp])
+            args.batch_source = lambda *_: [batch]
+            metrics = offline.run(args, streaming.decode_batch, "streaming")
+            rows = [json.loads(line) for line in
+                    (root / "predictions.jsonl").read_text(encoding="utf8").splitlines()]
+            self.assertGreater(len(rows), 1)
+            self.assertTrue(rows[-1]["final"])
+            for row in rows:
+                self.assertEqual([lane["reference"] for lane in row["lanes"]], ["好<complete>", None])
+            self.assertEqual(metrics["lanes_scored"], 1)
+            self.assertEqual(metrics["reference_chars"], 1)
+            self.assertEqual(metrics["reference_tags"], 1)
 
     def test_cer(self):
         self.assertEqual(offline.edit_distance(["a", "b", "c"], ["b", "z"]), 2)

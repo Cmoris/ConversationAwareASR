@@ -7,7 +7,7 @@ import json
 import logging
 import math
 from functools import lru_cache
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
@@ -124,8 +124,11 @@ def load_smoothconv_windows(feature_dir: Path, split: str, vad_path: Path, frame
     """
     lanes = ({}, {})
     speakers = defaultdict(lambda: (set(), set()))
+    split_dir = feature_dir / split
+    local_storage = {name: split_dir / name for name in ("feats", "feats.lca")
+                     if (split_dir / name).exists()}
     for channel in (0, 1):
-        path = feature_dir / split / f"channel_{channel}.jsonl.gz"
+        path = split_dir / f"channel_{channel}.jsonl.gz"
         for cut in CutSet.from_jsonl_lazy(path):
             if cut.recording.num_channels != 2:
                 continue
@@ -133,6 +136,12 @@ def load_smoothconv_windows(feature_dir: Path, split: str, vad_path: Path, frame
                 raise ValueError(f"Invalid or duplicate channel {channel} cut: {cut.id}")
             if cut.start != 0 or abs(cut.duration - cut.recording.duration) > 1e-3:
                 raise ValueError(f"{path} must hold full recordings; rerun compute_fbank")
+            # compute_fbank stores absolute paths. A copied split keeps its
+            # feature store next to the manifests, on either OS.
+            if cut.features is not None:
+                name = PureWindowsPath(cut.features.storage_path).name
+                if name in local_storage:
+                    cut.features = fastcopy(cut.features, storage_path=str(local_storage[name]))
             for supervision in cut.supervisions:
                 # Training does not use these vectors; they exhaust host memory.
                 supervision.custom.pop("speech_event_labels", None)

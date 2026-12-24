@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
-"""Print what DualAsrFbankDataModule yields for SmoothConv windows.
+"""Inspect actual paired training batches from SmoothConv or DuplexConv.
 
 Run from the project root:
   python -m data.test_dual_channel_datamodule \
-    --smoothconv-fbank-dir dataprocessing/smoothconv_cuts/fbank --split dev
+    --smoothconv-fbank-dir dataprocessing/duplexconv_cuts/fbank --split dev
 """
 
 import argparse
 import logging
+from itertools import islice
 
 import torch
 
 from data.dual_channel_datamodule import DualAsrFbankDataModule, str2bool
-
-# Frame timing used by Fbank + causal Zipformer (see activity_frame_timing in
-# dual_channel_asr_train.py): first decision at 0.1775 s, then every 40 ms.
-FRAME_TIMING = (0.1775, 0.040)
+from dataprocessing.annotate_vad_vap import IGNORE
 
 
 def describe(name, value):
@@ -23,17 +21,40 @@ def describe(name, value):
         print(f"  {name}: shape={tuple(value.shape)} dtype={value.dtype}")
     elif isinstance(value, dict):
         print(f"  {name}: dict keys={list(value.keys())}")
+    elif isinstance(value, list):
+        print(f"  {name}: list len={len(value)}")
     else:
         print(f"  {name}: {type(value).__name__}")
 
 
-def show_batch(batch, max_samples):
+def show_labels(name, row, preview, boundary=False):
+    row = row.long()
+    valid = row[row != IGNORE]
+    values, counts = valid.unique(return_counts=True)
+    most_common = sorted(zip(values.tolist(), counts.tolist()), key=lambda pair: -pair[1])
+    print(f"      {name}: valid={valid.numel()} ignored={row.numel() - valid.numel()} "
+          f"distinct={values.numel()} top_counts={dict(most_common[:8])}")
+    if preview:
+        print(f"        first frames={row[:preview].tolist()}")
+    if boundary:
+        positive = (row == 1).nonzero(as_tuple=True)[0]
+        print(f"        positive frame indices={positive[:preview].tolist()} "
+              f"total={positive.numel()}")
+
+
+def show_batch(batch, max_samples, frame_timing, sample_rate, preview):
     print(f"keys: {list(batch.keys())}")
     for key, value in batch.items():
         describe(key, value)
 
     x = batch["inputs"]
-    assert x.ndim == 4 and x.shape[1] == 2, f"Expected (B,2,T,F), got {tuple(x.shape)}"
+    assert x.ndim in (3, 4) and x.shape[1] == 2, f"Expected paired input, got {tuple(x.shape)}"
+    print("inputs layout:", "[B, 2, samples]" if x.ndim == 3 else "[B, 2, Fbank frames, bins]")
+    print("lane_text order: b0/ch0, b0/ch1, b1/ch0, b1/ch1, ...")
+    if frame_timing is not None:
+        first, step = (round(value * sample_rate) for value in frame_timing)
+        print(f"label grid: first={first * 1000 / sample_rate:g} ms, "
+              f"stride={step * 1000 / sample_rate:g} ms, ignore={IGNORE}")
 
     cuts = batch.get("cuts")
     for i in range(min(x.size(0), max_samples)):
@@ -41,46 +62,71 @@ def show_batch(batch, max_samples):
         if cuts:
             print(f"      recording={cuts[i].recording_id} start={cuts[i].start:.2f} "
                   f"dur={cuts[i].duration:.2f}")
-        print(f"      frames={batch['input_lens'][i].item()}")
+        length = batch["input_lens"][i].item()
+        duration_ms = batch["duration_ms"][i]
+        unit = "samples" if x.ndim == 3 else "fbank_frames"
+        print(f"      {unit}={length} duration_ms={duration_ms}")
         for c in (0, 1):
             print(f"      ch{c} asr_valid={bool(batch['asr_valid'][i, c])} "
                   f"text={batch['lane_text'][2 * i + c]!r}")
-        if "vad_labels" in batch:
-            vad = batch["vad_labels"][i]
-            vap = batch["vap_labels"][i]
-            # Only trailing padding is removed; -100 inside a cut means "ignore".
-            used = ((vad != -100).any(0) | (vap != -100)).nonzero()
-            length = used[-1].item() + 1 if len(used) else 0
-            print(f"      label frames={length}")
-            for name, row in (("vad ch0", vad[0].long()), ("vad ch1", vad[1].long()), ("vap", vap)):
-                row = row[:length]
-                values, counts = row.unique(return_counts=True)
-                summary = dict(zip(values.tolist(), counts.tolist()))
-                if length > 60:
-                    print(f"      {name}: counts={summary} head={row[:30].tolist()} "
-                          f"tail={row[-30:].tolist()}")
+            if preview and length:
+                values = x[i, c, :preview] if x.ndim == 3 else x[i, c, 0, :preview]
+                print(f"        {'samples' if x.ndim == 3 else 'first Fbank frame bins'}"
+                      f"={[round(v, 4) for v in values.tolist()]}")
+        if frame_timing is not None:
+            # Cut duration identifies real label frames, even when all labels
+            # toward the end of a cut are ignored.
+            samples = round(duration_ms * sample_rate / 1000)
+            frames = max(0, 1 + (samples - first) // step)
+            print(f"      label frames={frames}")
+            for name in ("boundary_labels", "vad_labels", "vap_labels"):
+                if name not in batch:
+                    continue
+                labels = batch[name][i, ..., :frames]
+                if labels.ndim == 1:
+                    show_labels(name, labels, preview)
                 else:
-                    print(f"      {name}={row.tolist()}")
+                    for c, row in enumerate(labels):
+                        show_labels(f"{name} ch{c}", row, preview,
+                                    boundary=name == "boundary_labels")
 
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     parser = argparse.ArgumentParser()
     DualAsrFbankDataModule.add_arguments(parser)
+    parser.set_defaults(num_workers=0)
     parser.add_argument("--split", choices=["train", "dev", "test"], default="dev")
     parser.add_argument("--num-batches", type=int, default=2)
     parser.add_argument("--max-samples", type=int, default=4)
+    parser.add_argument("--preview", type=int, default=8, help="Number of values to preview")
     parser.add_argument("--with-activity", type=str2bool, default=True,
-                        help="Align VAD/VAP labels as in training")
+                        help="Show Boundary, VAD and VAP labels aligned as in training")
+    parser.add_argument("--encoder-type", choices=["zapformer", "zipformer"], default="zapformer")
+    parser.add_argument("--causal", type=str2bool, default=True)
+    parser.add_argument("--use-raw-wav", type=str2bool, default=False)
+    parser.add_argument("--sample-rate", type=int, default=16000)
+    parser.add_argument("--boundary-delay-ms", type=float, default=0.0)
     args = parser.parse_args()
     if args.smoothconv_fbank_dir is None:
         parser.error("--smoothconv-fbank-dir is required")
+    if args.num_batches < 1 or args.max_samples < 1 or args.preview < 0:
+        parser.error("--num-batches and --max-samples must be positive; --preview can be zero")
+    if args.sample_rate <= 0 or args.boundary_delay_ms < 0:
+        parser.error("Sample rate must be positive and boundary delay must be nonnegative")
 
     args.shuffle = False
     args.drop_last = False
     args.enable_spec_aug = False
 
-    dm = DualAsrFbankDataModule(args, FRAME_TIMING if args.with_activity else None)
+    frame_timing = None
+    if args.with_activity:
+        from dual_channel_asr_train import activity_frame_timing, get_params
+
+        params = get_params()
+        params.update(vars(args))
+        frame_timing = activity_frame_timing(params)
+    dm = DualAsrFbankDataModule(args, frame_timing)
     if args.split == "train":
         dl = dm.train_dataloaders(dm.train_cuts())
     elif args.split == "dev":
@@ -88,11 +134,9 @@ def main():
     else:
         dl = dm.test_dataloaders(dm.test_cuts())
 
-    for i, batch in enumerate(dl):
-        if i >= args.num_batches:
-            break
+    for i, batch in enumerate(islice(dl, args.num_batches)):
         print(f"\n===== batch {i} =====")
-        show_batch(batch, args.max_samples)
+        show_batch(batch, args.max_samples, frame_timing, args.sample_rate, args.preview)
 
 
 if __name__ == "__main__":

@@ -64,7 +64,7 @@ class TestDualEncoders(unittest.TestCase):
                     "--num-heads", "4", "--query-head-dim", "16", "--value-head-dim", "16",
                     "--decoder-dim", "64", "--joiner-dim", "64", *extra,
                 ])))
-                params.update(feature_dim=80, subsampling_factor=4, blank_id=0, vocab_size=16,
+                params.update(feature_dim=80, subsampling_factor=4, blank_id=0, vocab_size=16, turn_ids=[7, 8, 9, 10], segment_id=11,
                               batch_idx_train=1, warm_step=100, simple_loss_scale=0.5,
                               ctc_loss_scale=0.2)
                 # 400-sample receptive field and 320-sample stride, as in training.
@@ -86,10 +86,10 @@ class TestDualEncoders(unittest.TestCase):
                     "input_lens": torch.tensor([65, 7]),
                     "asr_valid": torch.tensor([[True, False], [False, False]]),
                     "lane_text": ["abcd<complete>", "", "", ""],
-                    "boundary_labels": torch.full((2, 2, 15), -100.0),
+                    "floor_labels": torch.full((2, 2, 15), -100),
                 }
-                batch["boundary_labels"][0, :, :8] = 0
-                batch["boundary_labels"][0, 0, 2] = 1
+                batch["floor_labels"][0, :, :8] = 0
+                batch["floor_labels"][0, 0, 2] = 1
                 if raw:
                     batch["inputs"] = torch.randn(2, 2, 9360, requires_grad=True)
                     batch["input_lens"] = torch.tensor([9360, 70])
@@ -101,10 +101,10 @@ class TestDualEncoders(unittest.TestCase):
                 self.assertEqual(calls, expected[mode])
                 self.assertTrue(loss.isfinite())
                 self.assertEqual(info["asr_count"], 1)
-                self.assertGreater(info["boundary_loss"], 0)
+                self.assertGreater(info["floor_loss"], 0)
                 loss.backward()
                 for module in (model.encoder, model.joiner, model.ctc_output, model.interaction,
-                               model.boundary_head):
+                               model.floor_head):
                     grads = [p.grad for p in module.parameters() if p.grad is not None]
                     self.assertTrue(all(g.isfinite().all() for g in grads))
                     self.assertTrue(any(g.abs().sum() > 0 for g in grads))
@@ -119,24 +119,24 @@ class TestDualEncoders(unittest.TestCase):
                     out = model.encode_for_inference(batch["inputs"], batch["input_lens"])
                     # Swapping physical channels swaps every per-lane output.
                     swapped = model.encode_for_inference(batch["inputs"].flip(1), batch["input_lens"])
-                    for key in ("encoder_out", "boundary_logits", "vad_logits"):
+                    for key in ("encoder_out", "floor_logits", "vad_logits"):
                         torch.testing.assert_close(swapped[key], out[key].flip(1), atol=1e-4, rtol=1e-4)
                     if raw:
                         short = model.encode_for_inference(batch["inputs"][1:, :, :70], torch.tensor([70]))
                         self.assertEqual(short["lengths"].tolist(), [1])
-                        self.assertTrue(short["boundary_logits"].isfinite().all())
+                        self.assertTrue(short["floor_logits"].isfinite().all())
                     # Causal: a prefix gives the same outputs on its frames.
                     if not raw and params.causal:
                         prefix = model.encode_for_inference(batch["inputs"][:1, :, :41], torch.tensor([41]))
                         n = prefix["lengths"].item()
-                        torch.testing.assert_close(prefix["boundary_logits"][0, :, :n],
-                                                   out["boundary_logits"][0, :, :n],
+                        torch.testing.assert_close(prefix["floor_logits"][0, :, :n],
+                                                   out["floor_logits"][0, :, :n],
                                                    atol=1e-4, rtol=1e-4)
                 self.assertEqual(out["encoder_out"].shape, (2, 2, 15, width))
                 self.assertEqual(out["lengths"].tolist(), [15, 1])
-                self.assertEqual(out["boundary_logits"].shape, (2, 2, 15))
+                self.assertEqual(out["floor_logits"].shape, (2, 2, 15, 2))
                 self.assertEqual(out["vap_logits"].shape, (2, 15, 256))
-                self.assertTrue(out["boundary_logits"].isfinite().all())
+                self.assertTrue(out["floor_logits"].isfinite().all())
 
     @torch.no_grad()
     def test_long_context_blocks(self):

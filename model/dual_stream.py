@@ -5,7 +5,7 @@ import torch
 from lhotse import Fbank, FbankConfig
 
 from dataprocessing.annotate_vad_vap import VAP_WEIGHTS
-from .turn_events import TurnEvents
+from .turn_events import PrefixEvents
 
 
 class StreamingFbank:
@@ -50,7 +50,7 @@ class StreamingFbank:
 class StreamRecognition:
     """Incremental CTC collapse or one-symbol-per-frame RNN-T greedy decoding."""
 
-    def __init__(self, model, tokenizer, method, blank_id, first_ms, options):
+    def __init__(self, model, tokenizer, method, blank_id, first_ms):
         self.model = model
         self.method = method
         self.blank = blank_id
@@ -60,16 +60,17 @@ class StreamRecognition:
         self.first_ms = first_ms
         self.frames = 0
         self.dialogue_state = None
-        self.events = TurnEvents(tokenizer, **options) if model.boundary_head is not None else None
+        self.events = PrefixEvents(tokenizer)
         self.activity = None
         device = next(model.parameters()).device
         codes = torch.arange(256, device=device)
         bits = torch.as_tensor(VAP_WEIGHTS, device=device)
         self.vap_bits = ((codes[:, None] & bits) != 0).float()
 
-    def _tokens(self, lanes):
+    def _tokens(self, lanes, event):
         if self.method == "ctc":
-            for pair in self.model.ctc_output(lanes).argmax(-1).T.tolist():
+            scores = self.model.token_scores(self.model.ctc_output(lanes), event)
+            for pair in scores.argmax(-1).T.tolist():
                 emitted = [tok if tok != self.blank and tok != prev else None
                            for tok, prev in zip(pair, self.previous)]
                 self.previous = pair
@@ -80,11 +81,13 @@ class StreamRecognition:
             self.context = lanes.new_full((2, model.decoder.context_size), -1, dtype=torch.long)
             self.context[:, -1] = self.blank
         projected = model.joiner.encoder_proj(lanes)
-        for frame in projected.unbind(1):
+        for t, frame in enumerate(projected.unbind(1)):
             if self.decoder_out is None:
                 self.decoder_out = model.joiner.decoder_proj(
                     model.decoder(self.context, need_pad=False)).squeeze(1)
-            ids = model.joiner(frame, self.decoder_out, project_input=False).argmax(-1)
+            logits = model.joiner(frame, self.decoder_out, project_input=False)
+            logits = model.token_scores(logits, event[:, t], self.decoder_out)
+            ids = logits.argmax(-1)
             where = ids != self.blank
             if where.any():
                 updated = torch.cat((self.context[:, 1:], ids[:, None]), dim=1)
@@ -94,37 +97,33 @@ class StreamRecognition:
 
     def advance(self, encoded, available_ms):
         out, self.dialogue_state = self.model.stream_dialogue(encoded, self.dialogue_state)
-        boundary = out.get("boundary_logits")
-        if boundary is None:
-            probabilities = [[0.0, 0.0]] * encoded.size(2)
-        else:
-            probabilities = boundary[0].sigmoid().T.tolist()
         vap = out["vap_logits"][0, -1].float().softmax(-1) @ self.vap_bits
         activity_time = min(available_ms, round(self.first_ms + (self.frames + encoded.size(2) - 1) * 40))
         self.activity = dict(time_ms=activity_time, vad=out["vad_logits"][0, :, -1].sigmoid().tolist(),
                              vap=vap.reshape(2, 4).tolist())
         new_tokens = [[], []]
-        for probs, tokens in zip(probabilities, self._tokens(out["encoder_out"][0])):
+        event = out["event"][0]
+        floors = out["floor_logits"][0].float().softmax(-1).transpose(0, 1).tolist()
+        for t, tokens in enumerate(self._tokens(out["encoder_out"][0], event)):
             time = min(available_ms, round(self.first_ms + self.frames * 40))
             self.frames += 1
-            if self.events is not None:
-                self.events.observe(time, probs, tokens, available_ms)
+            self.events.observe_turns(time, tokens, floors[t], available_ms, self.frames - 1)
             for lane, token in zip(new_tokens, tokens):
                 if token is not None:
                     lane.append(token)
         return new_tokens
 
-    def commit(self, available_ms, final):
-        events = [] if self.events is None else self.events.commit(available_ms, final)
+    def commit(self, available_ms):
+        events = self.events.commit(available_ms)
         return dict(events=events, asr_delta="".join(e["asr_delta"] for e in events),
-                    floor_holder=None if self.events is None else self.events.floor,
+                    floor_holder=self.events.floor,
                     activity=self.activity)
 
 
 class StrictStreamingSession:
     """Push audio packets into one causal Zapformer session on a 40 ms output grid."""
 
-    def __init__(self, model, tokenizer, params, method=None, **event_options):
+    def __init__(self, model, tokenizer, params, method=None):
         if method is None:
             method = "greedy_search" if model.use_transducer else "ctc"
         if not params.get("strict_streaming") or method not in ("ctc", "greedy_search"):
@@ -136,7 +135,7 @@ class StrictStreamingSession:
         self.frontend_cache = model.encoder_embed.get_init_cache(2, self.device)
         self.encoder_cache = model.encoder.get_init_caches(2, self.device)
         self.recognition = StreamRecognition(
-            model, tokenizer, method, params.blank_id, 117.5, event_options)
+            model, tokenizer, method, params.blank_id, 117.5)
         self.offset = 0
         self.features = torch.empty(2, 0, 80, device=self.device)
         self.closed = False
@@ -155,8 +154,7 @@ class StrictStreamingSession:
             if (start_sample < consumed or self.closed) and end <= consumed:
                 return dict(final=self.closed, emitted_ms=self.clock_ms, token_deltas=[[], []],
                             events=[], asr_delta="", activity=self.recognition.activity,
-                            floor_holder=None if self.recognition.events is None
-                            else self.recognition.events.floor)
+                            floor_holder=self.recognition.events.floor)
             if start_sample != consumed:
                 raise ValueError("Audio packets must be contiguous")
         if self.closed:
@@ -187,5 +185,5 @@ class StrictStreamingSession:
                     out[:int(lengths[0])].transpose(0, 1).unsqueeze(0), available_ms)):
                 lane.extend(emitted)
         self.closed = final
-        result = self.recognition.commit(available_ms, final)
+        result = self.recognition.commit(available_ms)
         return dict(result, final=final, emitted_ms=available_ms, token_deltas=tokens)

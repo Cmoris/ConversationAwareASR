@@ -27,7 +27,7 @@ def describe(name, value):
         print(f"  {name}: {type(value).__name__}")
 
 
-def show_labels(name, row, preview, boundary=False):
+def show_labels(name, row, preview, floor=False):
     row = row.long()
     valid = row[row != IGNORE]
     values, counts = valid.unique(return_counts=True)
@@ -36,10 +36,9 @@ def show_labels(name, row, preview, boundary=False):
           f"distinct={values.numel()} top_counts={dict(most_common[:8])}")
     if preview:
         print(f"        first frames={row[:preview].tolist()}")
-    if boundary:
-        positive = (row == 1).nonzero(as_tuple=True)[0]
-        print(f"        positive frame indices={positive[:preview].tolist()} "
-              f"total={positive.numel()}")
+    if floor:
+        indices = (row != IGNORE).nonzero(as_tuple=True)[0][:preview]
+        print(f"        event frames (0=self, 1=other)={dict(zip(indices.tolist(), row[indices].tolist()))}")
 
 
 def show_batch(batch, max_samples, frame_timing, sample_rate, preview):
@@ -79,7 +78,7 @@ def show_batch(batch, max_samples, frame_timing, sample_rate, preview):
             samples = round(duration_ms * sample_rate / 1000)
             frames = max(0, 1 + (samples - first) // step)
             print(f"      label frames={frames}")
-            for name in ("boundary_labels", "vad_labels", "vap_labels"):
+            for name in ("floor_labels", "vad_labels", "vap_labels"):
                 if name not in batch:
                     continue
                 labels = batch[name][i, ..., :frames]
@@ -88,7 +87,7 @@ def show_batch(batch, max_samples, frame_timing, sample_rate, preview):
                 else:
                     for c, row in enumerate(labels):
                         show_labels(f"{name} ch{c}", row, preview,
-                                    boundary=name == "boundary_labels")
+                                    floor=name == "floor_labels")
 
 
 def main():
@@ -101,19 +100,18 @@ def main():
     parser.add_argument("--max-samples", type=int, default=4)
     parser.add_argument("--preview", type=int, default=8, help="Number of values to preview")
     parser.add_argument("--with-activity", type=str2bool, default=True,
-                        help="Show Boundary, VAD and VAP labels aligned as in training")
+                        help="Show Floor, VAD and VAP labels aligned as in training")
     parser.add_argument("--encoder-type", choices=["zapformer", "zipformer"], default="zapformer")
     parser.add_argument("--causal", type=str2bool, default=True)
     parser.add_argument("--use-raw-wav", type=str2bool, default=False)
     parser.add_argument("--sample-rate", type=int, default=16000)
-    parser.add_argument("--boundary-delay-ms", type=float, default=0.0)
     args = parser.parse_args()
     if args.smoothconv_fbank_dir is None:
         parser.error("--smoothconv-fbank-dir is required")
     if args.num_batches < 1 or args.max_samples < 1 or args.preview < 0:
         parser.error("--num-batches and --max-samples must be positive; --preview can be zero")
-    if args.sample_rate <= 0 or args.boundary_delay_ms < 0:
-        parser.error("Sample rate must be positive and boundary delay must be nonnegative")
+    if args.sample_rate <= 0:
+        parser.error("Sample rate must be positive")
 
     args.shuffle = False
     args.drop_last = False

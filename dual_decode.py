@@ -1,6 +1,6 @@
 """Decode the tagged transcript of each channel from SmoothConv windows or a stereo WAV.
 
-Each segment in a lane transcript ends with a turn tag (<complete>, <seg>, ...).
+A decoded Turn token closes the current segment in its own lane.
 Metrics: CER on the text without tags, and tag error rate on the tag sequences.
 
 Example: python dual_decode.py --exp-dir zipformer/exp --epoch 30 --split test
@@ -22,7 +22,9 @@ from data.dual_channel_datamodule import SmoothConvWindowDataset, load_smoothcon
 from data.tokenizer import Tokenizer
 from dataprocessing.preparedata import LANE_TAGS
 from dual_channel_asr_train import get_model, get_parser as training_parser
-from model.beam_search import greedy_search_batch, modified_beam_search
+from model.dual_search import search
+from model.turn_events import PrefixEvents
+from dual_channel_asr_train import activity_frame_timing
 from utils.checkpoint import (
     average_checkpoints, average_checkpoints_with_averaged_model, read_checkpoint,
 )
@@ -107,8 +109,8 @@ def load_model(args):
         weights = average_checkpoints(
             [args.exp_dir / f"epoch-{args.epoch - i}.pt" for i in range(args.avg)]
         )
-    # Legacy models have no calibrated boundary head.
-    params.use_boundary = any(name.startswith("boundary_head.") for name in weights)
+    if not params.get("turn_ids") or "floor_head.weight" not in weights:
+        raise ValueError("Expected a v3 dual-channel checkpoint with Event Gate and Floor Head")
     # Training may sample several sizes. Inference must use one deterministic size.
     for key, fallback in (("chunk_size", 32), ("left_context_frames", 256)):
         value = getattr(args, key)
@@ -128,6 +130,9 @@ def load_model(args):
     sp = Tokenizer.load(lang, args.lang_type or params.get("lang_type") or "bpe")
     if sp.get_piece_size() != params.vocab_size or sp.piece_to_id("<blk>") != params.blank_id:
         raise ValueError("Tokenizer size or blank ID differs from the checkpoint")
+    saved_ids = list(params.turn_ids) + [params.segment_id]
+    if [sp.id_to_piece(i) for i in saved_ids] != list(LANE_TAGS):
+        raise ValueError("Turn vocabulary differs from checkpoint")
     model = get_model(params)
     model.load_state_dict(weights, strict=True)
     model.to(args.device).eval()
@@ -198,16 +203,7 @@ def split_tags(text):
 
 def recognize(model, sp, params, args, out):
     """Decode both lanes from :meth:`forward_dialogue` outputs."""
-    encoded = out["encoder_out"].flatten(0, 1)
-    lengths = out["lengths"].repeat_interleave(2)
-    if args.decoding_method == "ctc":
-        paths = model.ctc_output(encoded).argmax(-1)
-        tokens = [[t for t in row[:n].unique_consecutive().tolist() if t != params.blank_id]
-                  for row, n in zip(paths, lengths.tolist())]
-    elif args.decoding_method == "modified_beam_search":
-        tokens = modified_beam_search(model, encoded, lengths, beam=args.beam)
-    else:
-        tokens = greedy_search_batch(model, encoded, lengths)
+    tokens, times = search(model, out, args.decoding_method, params.blank_id, args.beam)
     texts = sp.decode(tokens)
     results = []
     for b in range(out["lengths"].numel()):
@@ -216,7 +212,23 @@ def recognize(model, sp, params, args, out):
             text = texts[2 * b + c]
             plain, turns = split_tags(text)
             lanes.append(dict(text=text, plain_text=plain, turns=turns))
-        results.append(dict(lanes=lanes))
+        result = dict(lanes=lanes)
+        first, step = activity_frame_timing(params)
+        tracker = PrefixEvents(sp)
+        by_frame = {}
+        for c in range(2):
+            idx = 2 * b + c
+            for frame, token in zip(times[idx], tokens[idx]):
+                by_frame.setdefault(frame, [None, None])[c] = token
+        floors = out["floor_logits"][b].float().softmax(-1).transpose(0, 1).tolist()
+        end_ms = round((first + (int(out["lengths"][b]) - 1) * step) * 1000)
+        for frame, pair in sorted(by_frame.items()):
+            stamp = round((first + frame * step) * 1000)
+            tracker.observe_turns(stamp, pair, floors[frame], end_ms, frame)
+        events = tracker.commit(end_ms)
+        result.update(events=events, floor_holder=tracker.floor,
+                      asr_delta="".join(e["asr_delta"] for e in events))
+        results.append(result)
     return results
 
 
@@ -328,6 +340,8 @@ def run(args, decoder=decode_batch, mode="offline"):
                     for c, lane in enumerate(result["lanes"]):
                         ref = (batch["lane_text"][2 * i + c]
                                if has_reference and batch["asr_valid"][i, c] else None)
+                        if ref is not None:
+                            ref = ref.replace("<seg>", "")
                         lane["reference"] = ref
                         if not result["final"] or ref is None:
                             continue

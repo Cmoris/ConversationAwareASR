@@ -1,13 +1,5 @@
-"""Train two-lane ASR with VAD and VAP heads on aligned SmoothConv windows.
-
-Run scripts/dual_channel_asr_train.sh or pass --smoothconv-fbank-dir and --lang
-directly. Each physical channel is decoded as its own lane after a causal
-cross-channel interaction. Each lane transcript concatenates the segments in
-the window, each followed by a turn tag token (<complete>, <seg>, ...), so
-segment ends and turns are predicted by the ASR head. A lane with a segment
-cut by the window edge has no ASR loss. VAD/VAP use frame labels.
-ASR uses RNN-T by default; --use-ctc true enables CTC, and --use-transducer
-false selects CTC alone.
+"""V3 dual-lane ASR. Shared acoustic weights, independent text paths and
+causal interaction for Turn, Floor, VAD and VAP. RNN-T is the default.
 """
 
 
@@ -16,6 +8,7 @@ from __future__ import annotations
 import argparse
 import copy
 import logging
+import math
 from pathlib import Path
 from shutil import copyfile
 from typing import Any, Dict, Optional, Tuple, Union
@@ -28,6 +21,7 @@ import torch.nn as nn
 
 
 from data.dual_channel_datamodule import DualAsrFbankDataModule
+from dataprocessing.preparedata import LANE_TAGS, SEGMENT_TAG
 from model.decoder import Decoder
 from model.joiner import Joiner
 from model.encoders import add_encoder_arguments, build_encoder, resolve_encoder_defaults
@@ -154,12 +148,10 @@ def add_model_arguments(parser: argparse.ArgumentParser):
         help="If True, use CTC head.",
     )
 
-    parser.add_argument(
-        "--use-pretrained",
-        type=str2bool,
-        default=False,
-        help="Use a pretrained encoder.",
-    )
+    parser.add_argument("--use-cr-ctc", type=str2bool, default=False,
+                        help="Train on two views with symmetric CTC consistency. Enables CTC.")
+    parser.add_argument("--cr-loss-scale", type=float, default=0.2,
+                        help="Weight of the frame-level consistency loss during training.")
 
     parser.add_argument(
         "--encoder-embed-type",
@@ -191,10 +183,7 @@ def add_model_arguments(parser: argparse.ArgumentParser):
                         help="Long-context history in blocks (150 = 30 s at 5 Hz).")
     parser.add_argument("--vad-loss-scale", type=float, default=0.2)
     parser.add_argument("--vap-loss-scale", type=float, default=0.3)
-    parser.add_argument("--use-boundary", type=str2bool, default=True)
-    parser.add_argument("--boundary-loss-scale", type=float, default=0.2)
-    parser.add_argument("--boundary-pos-weight", type=float, default=5.0)
-    parser.add_argument("--boundary-delay-ms", type=float, default=0.0)
+    parser.add_argument("--floor-loss-scale", type=float, default=0.2)
     parser.add_argument("--strict-streaming", type=str2bool, default=False,
                         help="Zero acoustic lookahead on the 40 ms output grid")
 
@@ -239,15 +228,6 @@ def get_parser():
         help="""Resume training from this epoch. It should be positive.
         If larger than 1, it will load checkpoint from
         exp-dir/epoch-{start_epoch-1}.pt
-        """,
-    )
-
-    parser.add_argument(
-        "--start-batch",
-        type=int,
-        default=0,
-        help="""If positive, --start-epoch is ignored and
-        it loads the checkpoint from exp-dir/checkpoint-{start_batch}.pt
         """,
     )
 
@@ -543,7 +523,8 @@ def get_model(params: AttributeDict) -> nn.Module:
         long_context_blocks=params.long_context_blocks,
         use_local_context=params.use_local_context,
         use_long_context=params.use_long_context,
-        use_boundary=params.get("use_boundary", True),
+        turn_ids=params.turn_ids,
+        segment_id=params.segment_id,
     )
 
 
@@ -556,10 +537,7 @@ def load_checkpoint_if_available(
 ) -> Optional[Dict[str, Any]]:
     """Load checkpoint from file.
 
-    If params.start_batch is positive, it will load the checkpoint from
-    `params.exp_dir/checkpoint-{params.start_batch}.pt`. Otherwise, if
-    params.start_epoch is larger than 1, it will load the checkpoint from
-    `params.start_epoch - 1`.
+    Resume from the previous epoch when start_epoch exceeds one.
 
     Apart from loading state dict for `model` and `optimizer` it also updates
     `best_train_epoch`, `best_train_loss`, `best_valid_epoch`,
@@ -579,9 +557,7 @@ def load_checkpoint_if_available(
     Returns:
       Return a dict containing previously saved training info.
     """
-    if params.start_batch > 0:
-        filename = params.exp_dir / f"checkpoint-{params.start_batch}.pt"
-    elif params.start_epoch > 1:
+    if params.start_epoch > 1:
         filename = params.exp_dir / f"epoch-{params.start_epoch-1}.pt"
     else:
         return None
@@ -595,6 +571,10 @@ def load_checkpoint_if_available(
         optimizer=optimizer,
         scheduler=scheduler,
     )
+
+    for key in ("turn_ids", "segment_id"):
+        if saved_params.get(key) != params.get(key):
+            raise ValueError(f"Incompatible v3 tokenizer or checkpoint: {key}")
 
     # Absolute and rotary encoders have identical parameter shapes. A strict
     # state dict load alone cannot detect a change in their position semantics.
@@ -618,10 +598,6 @@ def load_checkpoint_if_available(
     ]
     for k in keys:
         params[k] = saved_params[k]
-
-    if params.start_batch > 0:
-        if "cur_epoch" in saved_params:
-            params["start_epoch"] = saved_params["cur_epoch"]
 
     return saved_params
 
@@ -710,7 +686,8 @@ def compute_loss(
     feature_lens = batch["input_lens"].to(device)
     asr_valid = batch["asr_valid"].to(device).bool()  # (B, 2)
     # One tagged transcript per lane, ordered b0c0, b0c1, ...
-    y = k2.RaggedTensor(sp.encode(batch["lane_text"], out_type=int))
+    texts = [text.replace(SEGMENT_TAG, "") for text in batch["lane_text"]]
+    y = k2.RaggedTensor(sp.encode(texts, out_type=int))
     batch_idx_train = params.batch_idx_train
     warm_step = params.warm_step
 
@@ -719,8 +696,12 @@ def compute_loss(
     if is_training and params.get("encoder_type") == "zapformer":
         aux_scale = params.aux_loss_scale * grad_scale * (0.25 if batch_idx_train > 2000 else 1.0)
 
+    use_cr_ctc = is_training and params.get("use_cr_ctc", False)
+    second = batch.get("cr_inputs") if use_cr_ctc else None
     with torch.set_grad_enabled(is_training):
         outputs = model(
+            use_cr_ctc=use_cr_ctc,
+            cr_inputs=second.to(device) if second is not None else None,
             x=features,
             x_lens=feature_lens,
             y=y,
@@ -731,8 +712,7 @@ def compute_loss(
             encoder_aux_loss_scale=aux_scale,
             vad_labels=batch.get("vad_labels"),
             vap_labels=batch.get("vap_labels"),
-            boundary_labels=batch.get("boundary_labels"),
-            boundary_pos_weight=params.get("boundary_pos_weight", 5.0),
+            floor_labels=batch.get("floor_labels"),
         )
         simple_loss = outputs["simple_loss"]
         pruned_loss = outputs["pruned_loss"]
@@ -743,7 +723,7 @@ def compute_loss(
         loss = features.size(0) * (
             params.vad_loss_scale * outputs["vad_loss"]
             + params.vap_loss_scale * outputs["vap_loss"]
-            + params.get("boundary_loss_scale", 0.2) * outputs["boundary_loss"]
+            + params.get("floor_loss_scale", 0.2) * outputs["floor_loss"]
         )
 
         if params.use_transducer:
@@ -764,6 +744,8 @@ def compute_loss(
 
         if params.use_ctc:
             loss += params.ctc_loss_scale * ctc_loss
+        if use_cr_ctc:
+            loss += params.cr_loss_scale * outputs["cr_loss"]
 
     assert loss.requires_grad == is_training
 
@@ -781,7 +763,9 @@ def compute_loss(
     if params.use_ctc:
         info["ctc_loss"] = ctc_loss.detach().cpu().item()
 
-    for name in ("vad_loss", "vap_loss", "boundary_loss"):
+    if use_cr_ctc:
+        info["cr_loss"] = outputs["cr_loss"].detach().item()
+    for name in ("vad_loss", "vap_loss", "floor_loss"):
         info[name] = outputs[name].detach().item() * features.size(0)
     info["asr_count"] = outputs["asr_count"]
     return loss, info
@@ -799,6 +783,7 @@ def compute_validation_loss(
 
     tot_loss = MetricsTracker()
 
+    previewed = False
     for batch_idx, batch in enumerate(valid_dl):
         loss, loss_info = compute_loss(
             params=params,
@@ -808,6 +793,18 @@ def compute_validation_loss(
             is_training=False,
         )
         assert loss.requires_grad is False
+        if not previewed and (world_size == 1 or torch.distributed.get_rank() == 0):
+            for lane, text in enumerate(batch["lane_text"]):
+                if not text or not batch["asr_valid"].flatten()[lane]:
+                    continue
+                i, channel = divmod(lane, 2)
+                sample = {key: batch[key][i:i + 1] for key in ("inputs", "input_lens")}
+                module = model.module if isinstance(model, DDP) else model
+                prediction = predict_batch(module, sp, sample)["text"][0][channel]
+                logging.info("Validation preview %s lane %s reference=%r prediction=%r",
+                             batch["ids"][i], "AB"[channel], text.replace(SEGMENT_TAG, ""), prediction)
+                previewed = True
+                break
         tot_loss = tot_loss + loss_info
 
     if world_size > 1:
@@ -867,10 +864,6 @@ def train_one_epoch(
         be set to 0.
     """
     model.train()
-
-    if params.use_pretrained:
-        m = model.module if isinstance(model, DDP) else model
-        m.encoder.eval()
 
     tot_loss = MetricsTracker()
 
@@ -983,6 +976,7 @@ def train_one_epoch(
 
             logging.info(
                 f"Epoch {params.cur_epoch}, "
+                f"ASR lanes {loss_info['asr_count']}/{batch_size * 2}, "
                 f"batch {batch_idx}, loss[{loss_info}], "
                 f"tot_loss[{tot_loss}], batch size: {batch_size}, "
                 f"lr: {cur_lr:.2e}, "
@@ -1062,21 +1056,20 @@ def predict_batch(model, sp, batch):
     out = model.encode_for_inference(
         batch["inputs"].to(device), batch["input_lens"].to(device)
     )
-    encoder_out = out["encoder_out"].flatten(0, 1)
-    lengths = out["lengths"].repeat_interleave(2)
-    if model.use_transducer:
-        from model.beam_search import greedy_search_batch
-
-        token_ids = greedy_search_batch(model, encoder_out, lengths)
-    else:
-        blank_id = sp.piece_to_id("<blk>")
-        paths = model.ctc_output(encoder_out).argmax(dim=-1)
-        token_ids = [
-            [token for token in path[:length].unique_consecutive().tolist() if token != blank_id]
-            for path, length in zip(paths, lengths.tolist())
-        ]
+    from model.dual_search import search
+    method = "greedy_search" if model.use_transducer else "ctc"
+    token_ids, _ = search(model, out, method, sp.piece_to_id("<blk>"))
     texts = sp.decode(token_ids)
     return {"text": [texts[i:i + 2] for i in range(0, len(texts), 2)]}
+
+
+def configure_turn_vocab(params, sp):
+    ids = [sp.piece_to_id(tag) for tag in LANE_TAGS]
+    for tag, idx in zip(LANE_TAGS, ids):
+        if sp.id_to_piece(idx) != tag:
+            raise ValueError(f"Missing atomic Turn symbol {tag} in tokenizer")
+    params.turn_ids = ids[:-1]
+    params.segment_id = ids[-1]
 
 
 def run(rank, world_size, args):
@@ -1125,6 +1118,7 @@ def run(rank, world_size, args):
     # <blk> is defined in local/prepare_lang_char.py
     params.blank_id = sp.piece_to_id("<blk>")
     params.vocab_size = sp.get_piece_size()
+    configure_turn_vocab(params, sp)
 
     if not params.use_transducer:
         params.ctc_loss_scale = 1.0
@@ -1331,8 +1325,12 @@ def main():
     DualAsrFbankDataModule.add_arguments(parser)
     
     args = parser.parse_args()
+    if args.use_cr_ctc:
+        args.use_ctc = True
+    if not math.isfinite(args.cr_loss_scale) or args.cr_loss_scale < 0:
+        parser.error("--cr-loss-scale must be finite and nonnegative")
     if not args.exp_dir:
-        args.exp_dir = "exp_smoothconv_dual"
+        args.exp_dir = "exp_smoothconv_dual_v3"
         if args.encoder_type != "zipformer":
             args.exp_dir += f"_{args.encoder_type}"
         if args.use_raw_wav:
@@ -1344,16 +1342,12 @@ def main():
         parser.error("--smoothconv-fbank-dir is required")
     if args.lang is None:
         parser.error("--lang is required")
-    if args.boundary_loss_scale < 0 or args.boundary_pos_weight <= 0 or args.boundary_delay_ms < 0:
-        parser.error("Boundary loss scale and delay must be nonnegative, and positive weight must be positive")
-    if args.on_the_fly_feats or args.use_pretrained:
-        parser.error("On-the-fly Fbanks and pretrained encoders are unsupported")
+    if args.floor_loss_scale < 0:
+        parser.error("Floor loss scale must be nonnegative")
     frontend = "linear" if args.use_raw_wav else "conv"
     if args.encoder_embed_type not in (None, frontend):
         parser.error(f"This input mode requires --encoder-embed-type {frontend}")
     args.encoder_embed_type = frontend
-    if args.start_batch:
-        parser.error("SmoothConv paired cuts support resume from --start-epoch only")
 
     world_size = args.world_size
     assert world_size >= 1

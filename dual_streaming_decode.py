@@ -19,8 +19,6 @@ def get_parser():
                         help="Print each final dataset prediction JSON line to stdout")
     parser.add_argument("--continuous", action=BooleanOptionalAction, default=True,
                         help="Replay complete recordings from a dataset split")
-    parser.add_argument("--turn-match-ms", type=int, default=200)
-    parser.add_argument("--boundary-threshold", type=float, default=0.5)
     parser.set_defaults(batch_source=batches)
     return parser
 
@@ -93,11 +91,6 @@ def batches(args, params):
         yield from offline.batches(args, params)
 
 
-def event_options(args, params):
-    return dict(match_ms=args.turn_match_ms, threshold=args.boundary_threshold,
-                boundary_delay_ms=params.get("boundary_delay_ms", 0))
-
-
 def packet_results(packets, tokenizer, final_only, partial_deltas=False):
     transcripts = [[], []]
     pending = []
@@ -123,7 +116,7 @@ def packet_results(packets, tokenizer, final_only, partial_deltas=False):
 
 def strict_packets(model, sp, params, args, batch, index):
     session = StrictStreamingSession(
-        model, sp, params, args.decoding_method, **event_options(args, params))
+        model, sp, params, args.decoding_method)
     if "audio_path" in batch:
         import soundfile as sf
 
@@ -156,7 +149,7 @@ def strict_packets(model, sp, params, args, batch, index):
 def cached_packets(model, sp, params, args, x):
     recognizer = StreamRecognition(
         model, sp, args.decoding_method, params.blank_id,
-        1000 * activity_frame_timing(params)[0], event_options(args, params))
+        1000 * activity_frame_timing(params)[0])
     tokens = [[], []]
     for end, final, lanes in encoder_chunks(model, x, params):
         now = round(end * 10 + 7.5)
@@ -164,9 +157,16 @@ def cached_packets(model, sp, params, args, x):
             pending.extend(emitted)
         if end == x.size(2) and not final:
             continue
-        yield dict(recognizer.commit(now, final), final=final, emitted_ms=now,
+        yield dict(recognizer.commit(now), final=final, emitted_ms=now,
                    input_frames=end, stream_mode="cached", token_deltas=tokens)
         tokens = [[], []]
+
+
+def preview(result, final):
+    # Recomputed prefixes can change. Never commit their events twice.
+    if not final and "events" in result:
+        result.update(events=[], asr_delta="", floor_holder=None)
+    return result
 
 
 def decode_batch(model, sp, params, args, batch):
@@ -204,7 +204,7 @@ def decode_batch(model, sp, params, args, batch):
                 lengths = torch.tensor([history.size(2)], device=x.device)
                 encoded = model.forward_dialogue(history, lengths)
                 result, = offline.recognize(model, sp, params, args, encoded)
-                yield i, dict(result, final=final, input_frames=end, stream_mode="cached")
+                yield i, dict(preview(result, final), final=final, input_frames=end, stream_mode="cached")
         else:
             ends = [n] if args.final_only else range(step, n + step, step)
             for end in ends:
@@ -214,7 +214,7 @@ def decode_batch(model, sp, params, args, batch):
                 )
                 result, = offline.recognize(model, sp, params, args, encoded)
                 unit = "input_samples" if params.use_raw_wav else "input_frames"
-                yield i, dict(result, final=end == n, stream_mode="prefix", **{unit: end})
+                yield i, dict(preview(result, end == n), final=end == n, stream_mode="prefix", **{unit: end})
 
 
 if __name__ == "__main__":

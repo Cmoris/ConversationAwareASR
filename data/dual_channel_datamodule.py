@@ -12,21 +12,18 @@ from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 import torch
-import torch.nn.functional as F
-from lhotse import CutSet, Fbank, FbankConfig, load_manifest_lazy
+from lhotse import CutSet
 from lhotse.dataset import (
     DynamicBucketingSampler,
-    K2SpeechRecognitionDataset,
     SimpleCutSampler,
     SpecAugment,
 )
-from lhotse.dataset.input_strategies import AudioSamples, OnTheFlyFeatures, PrecomputedFeatures
 from lhotse.dataset.collation import collate_features
 from lhotse.utils import fastcopy
 from torch.utils.data import DataLoader
 
 from dataprocessing.annotate_vad_vap import ActivityLabels, IGNORE
-from dataprocessing.preparedata import lane_piece
+from dataprocessing.preparedata import lane_piece, TURN_CLASSES
 
 # Window edges are rounded to 10 ms; segment edges within this distance count as inside.
 EDGE_EPS = 0.01
@@ -90,32 +87,30 @@ def lane_window_target(pieces, start, end, unexplained):
     return "".join(texts), valid
 
 
-def boundary_targets(segments, unknown, start, end, rate, first, step, delay_ms):
-    """Label the first available encoder frame at or after each segment end."""
+def floor_targets(pair, start, end, rate, first, step):
+    """Use full-recording annotations, including the holder before the window."""
     decisions = np.arange(start + first, end + 1, step)
-    lo = np.maximum(start * 100 // rate, (decisions - step) * 100 // rate)
-    hi = (decisions * 100 + rate - 1) // rate
-    target = np.where(unknown[hi] == unknown[lo], 0.0, IGNORE)
-    assigned = set()
-    delay = round(delay_ms * rate / 1000)
-    for _, finish, supervised in segments:
-        finish = round(finish * rate)
-        if not start < finish <= end:
-            continue
-        index = int(np.searchsorted(decisions, finish + delay))
-        if index == len(decisions):
-            continue
-        if index in assigned or not supervised:
-            target[index] = IGNORE
-        assigned.add(index)
-        if target[index] != IGNORE:
-            target[index] = 1.0
-    return target.tolist()
+    targets = np.full((len(decisions), 2), IGNORE, dtype=np.int64)
+    for channel, cut in enumerate(pair):
+        seen = set()
+        for segment in cut.supervisions:
+            finish = round(segment.end * rate)
+            if not start < finish <= end or segment.custom.get("turn") not in TURN_CLASSES:
+                continue
+            index = int(np.searchsorted(decisions, finish))
+            if index >= len(decisions):
+                continue
+            holder = segment.custom.get("floor_holder")
+            if index in seen or segment.custom.get("floor_conflict") or holder not in (0, 1):
+                targets[index, channel] = IGNORE
+            else:
+                targets[index, channel] = int(holder != channel)
+            seen.add(index)
+    return targets.tolist()
 
 
 def load_smoothconv_windows(feature_dir: Path, split: str, vad_path: Path, frame_timing,
                             window: float, hop: float, tolerance: float,
-                            boundary_delay_ms: float = 0.0,
                             whole_recordings: bool = False) -> Tuple[CutSet, CutSet]:
     """Cut two-speaker recordings into aligned windows with per-lane targets and labels.
 
@@ -177,24 +172,20 @@ def load_smoothconv_windows(feature_dir: Path, split: str, vad_path: Path, frame
         full_frames = num_samples * 100 // rate
         duration = pair[0].duration
 
-        pieces, unexplained, busy, boundaries, boundary_unknown = [], [], [], [], []
+        pieces, unexplained, busy = [], [], []
         for channel, cut in enumerate(pair):
             lane = []
-            segment_ends = []
             covered = np.zeros(len(vad), dtype=bool)
             for supervision in cut.supervisions:
                 covered[math.floor(supervision.start * 100):math.ceil(supervision.end * 100)] = True
                 piece = lane_piece(supervision.text or "", supervision.custom.get("turn"),
                                    supervision.custom.get("asr_valid", False))
-                segment_ends.append((supervision.start, supervision.end, piece is not None))
                 if piece is not None:
                     lane.append((supervision.start, supervision.end, piece))
                     busy.append((supervision.start, supervision.end))
             lane.sort(key=lambda p: (p[1], p[0]))
             pieces.append(lane)
-            boundaries.append(segment_ends)
             unknown = (vad[:, channel] == IGNORE) & ~covered
-            boundary_unknown.append(np.concatenate(([0], np.cumsum(unknown))))
             unknown[full_frames:] = False
             # Redacted or unannotated speech is busy too.
             edges = np.flatnonzero(np.diff(np.concatenate(([0], unknown.astype(np.int8), [0]))))
@@ -216,9 +207,8 @@ def load_smoothconv_windows(feature_dir: Path, split: str, vad_path: Path, frame
                 step = round(frame_timing[1] * rate)
                 custom.update(labels.for_cut(
                     first_sample, end_sample - first_sample, first, step))
-                custom["boundary_labels"] = list(zip(*(boundary_targets(
-                    boundaries[c], boundary_unknown[c], first_sample, end_sample,
-                    rate, first, step, boundary_delay_ms) for c in (0, 1))))
+                custom["floor_labels"] = floor_targets(
+                    pair, first_sample, end_sample, rate, first, step)
             window_id = rec_id if whole_recordings else f"{rec_id}/{start:.2f}-{end:.2f}"
             for channel, cut in enumerate(pair):
                 piece = cut if whole_recordings else cut.truncate(
@@ -250,15 +240,25 @@ class SmoothConvWindowDataset:
     lane_text has 2B entries ordered (b0 ch0, b0 ch1, b1 ch0, ...); asr_valid is (B, 2).
     """
 
-    def __init__(self, partners, transforms, return_cuts, use_raw_wav=False, sample_rate=16000):
+    def __init__(self, partners, transforms, return_cuts, use_raw_wav=False, sample_rate=16000,
+                 use_cr_ctc=False):
         self.use_raw_wav = use_raw_wav
         self.sample_rate = sample_rate
         self.partners = {cut.id: cut for cut in partners}
         self.transforms = transforms
+        self.use_cr_ctc = use_cr_ctc and not use_raw_wav
         self.return_cuts = return_cuts
+
+    def _augment(self, ch0, ch1):
+        # Apply each transform to the aligned lane pair, once per view.
+        features = torch.cat((ch0, ch1), dim=-1)
+        for transform in self.transforms:
+            features = transform(features)
+        return torch.stack(features.chunk(2, dim=-1), dim=1)
 
     def __getitem__(self, cuts):
         cuts = list(cuts)
+        second = None
         if self.use_raw_wav:
             # Decode each stereo window once in physical channel order.
             pairs = []
@@ -271,27 +271,28 @@ class SmoothConvWindowDataset:
                 pairs.append(torch.from_numpy(audio[channels].T))
             lengths = torch.tensor([pair.size(0) for pair in pairs], dtype=torch.long)
             batch = torch.nn.utils.rnn.pad_sequence(pairs, batch_first=True)
-            ch0, ch1 = batch.unbind(dim=2)
+            inputs = batch.transpose(1, 2)
         else:
             ch0, lengths = collate_features(CutSet.from_cuts(cuts))
             ch1, lengths_ch1 = collate_features(
                 CutSet.from_cuts(self.partners[cut.id] for cut in cuts))
             if not torch.equal(lengths, lengths_ch1):
                 raise ValueError("Physical channel feature lengths differ")
-            # Apply time warping once to the two aligned lanes.
-            features = torch.cat((ch0, ch1), dim=-1)
-            for transform in self.transforms:
-                features = transform(features)
-            ch0, ch1 = features.chunk(2, dim=-1)
+            inputs = self._augment(ch0, ch1)
+            if self.use_cr_ctc:
+                second = self._augment(ch0, ch1)
+
         metadata = [cut.custom for cut in cuts]
         batch = {
-            "inputs": torch.stack((ch0, ch1), dim=1),
+            "inputs": inputs,
             "input_lens": lengths,
             "ids": [cut.id for cut in cuts],
             "duration_ms": [round(cut.duration * 1000) for cut in cuts],
             "lane_text": [text for meta in metadata for text in meta["lane_text"]],
             "asr_valid": torch.tensor([meta["asr_valid"] for meta in metadata], dtype=torch.bool),
         }
+        if second is not None:
+            batch["cr_inputs"] = second
         if self.return_cuts:
             batch["cuts"] = cuts
         if any("vad_25hz" in meta or "vap_25hz" in meta for meta in metadata):
@@ -303,101 +304,11 @@ class SmoothConvWindowDataset:
                 vad, batch_first=True, padding_value=IGNORE).transpose(1, 2)
             batch["vap_labels"] = torch.nn.utils.rnn.pad_sequence(
                 vap, batch_first=True, padding_value=IGNORE)
-        if any("boundary_labels" in meta for meta in metadata):
-            boundaries = [torch.as_tensor(meta.get("boundary_labels", []),
-                                         dtype=torch.float32).reshape(-1, 2)
-                          for meta in metadata]
-            batch["boundary_labels"] = torch.nn.utils.rnn.pad_sequence(
-                boundaries, batch_first=True, padding_value=IGNORE).transpose(1, 2)
-        return batch
-
-
-class DualChannelK2SpeechRecognitionDataset:
-    """
-    Wrap two single-channel Lhotse CutSets into one dual-channel batch.
-
-    The sampler samples from channel 0 CutSet. For each sampled cut id, this
-    dataset fetches the cut with the same id from channel 1 CutSet, runs the
-    normal K2SpeechRecognitionDataset pipeline on both sides, and returns:
-
-        batch["inputs"]:        [B, 2, T] for AudioSamples
-                              or [B, 2, T, F] for OnTheFlyFeatures
-        batch["input_lens"]:    max(input_lens_ch0, input_lens_ch1)
-        batch["inputs_ch0"] / batch["inputs_ch1"]
-        batch["input_lens_ch0"] / batch["input_lens_ch1"]
-        batch["supervisions_ch0"] / batch["supervisions_ch1"]
-
-    `batch["supervisions"]` is kept as channel 0 for compatibility with
-    existing icefall/k2 training code.
-    """
-
-    def __init__(
-        self,
-        cuts_ch1: CutSet,
-        input_strategy,
-        input_transforms=None,
-        return_cuts: bool = False,
-    ):
-        self.cuts_ch1_by_id = {c.id: c for c in cuts_ch1}
-        self.dataset_ch0 = K2SpeechRecognitionDataset(
-            input_strategy=input_strategy,
-            input_transforms=input_transforms or [],
-            return_cuts=return_cuts,
-        )
-        self.dataset_ch1 = K2SpeechRecognitionDataset(
-            input_strategy=input_strategy,
-            input_transforms=input_transforms or [],
-            return_cuts=return_cuts,
-        )
-
-    @staticmethod
-    def _pad_time(x: torch.Tensor, target_len: int) -> torch.Tensor:
-        """Pad tensor on its time dimension. Expected [B,T] or [B,T,F]."""
-        cur_len = x.shape[1]
-        if cur_len == target_len:
-            return x
-        pad_len = target_len - cur_len
-        if pad_len < 0:
-            return x[:, :target_len]
-        if x.ndim == 2:      # [B, T]
-            return F.pad(x, (0, pad_len))
-        if x.ndim == 3:      # [B, T, F]
-            return F.pad(x, (0, 0, 0, pad_len))
-        raise ValueError(f"Unsupported input shape: {tuple(x.shape)}")
-
-    def __getitem__(self, cuts_ch0: CutSet) -> Dict[str, Any]:
-        missing = [c.id for c in cuts_ch0 if c.id not in self.cuts_ch1_by_id]
-        if missing:
-            raise KeyError(
-                f"{len(missing)} cuts from channel 0 are missing in channel 1. "
-                f"Examples: {missing[:5]}"
-            )
-
-        cuts_ch1 = CutSet.from_cuts(self.cuts_ch1_by_id[c.id] for c in cuts_ch0)
-
-        batch_ch0 = self.dataset_ch0[cuts_ch0]
-        batch_ch1 = self.dataset_ch1[cuts_ch1]
-
-        x0 = batch_ch0["inputs"]
-        x1 = batch_ch1["inputs"]
-        target_len = max(x0.shape[1], x1.shape[1])
-        x0 = self._pad_time(x0, target_len)
-        x1 = self._pad_time(x1, target_len)
-
-        batch = dict(batch_ch0)
-        batch["inputs_ch0"] = x0
-        batch["inputs_ch1"] = x1
-        batch["input_lens_ch0"] = batch_ch0["supervisions"].get("num_frames", batch_ch0["supervisions"].get("num_samples", None))
-        batch["input_lens_ch1"] = batch_ch1["supervisions"].get("num_frames", batch_ch1["supervisions"].get("num_samples", None))
-        batch["supervisions_ch0"] = batch_ch0["supervisions"]
-        batch["supervisions_ch1"] = batch_ch1["supervisions"]
-
-        # [B, 2, T] for raw samples, [B, 2, T, F] for fbank/features.
-        batch["inputs"] = torch.stack([x0, x1], dim=1)
-        batch["input_lens"] = torch.maximum(
-            batch["input_lens_ch0"], batch["input_lens_ch1"]
-        )
-
+        if any("floor_labels" in meta for meta in metadata):
+            floors = [torch.as_tensor(meta.get("floor_labels", []), dtype=torch.long).reshape(-1, 2)
+                      for meta in metadata]
+            batch["floor_labels"] = torch.nn.utils.rnn.pad_sequence(
+                floors, batch_first=True, padding_value=IGNORE).transpose(1, 2)
         return batch
 
 
@@ -408,32 +319,12 @@ class DualAsrFbankDataModule:
         self.args = args
         self.activity_frame_timing = activity_frame_timing
         self.smoothconv_fbank_dir = getattr(args, "smoothconv_fbank_dir", None)
-        if self.smoothconv_fbank_dir is not None and args.on_the_fly_feats:
-            raise ValueError("SmoothConv dyads require precomputed Fbanks")
 
     @classmethod
     def add_arguments(cls, parser: argparse.ArgumentParser):
         group = parser.add_argument_group(
             title="ASR data related options",
             description="Options for preparing PyTorch DataLoaders from Lhotse CutSets.",
-        )
-        group.add_argument(
-            "--manifest-dir",
-            type=Path,
-            default=Path("data/manifests"),
-            help="Backward-compatible single manifest dir. Used as ch0 when --manifest-dir-ch0 is not set.",
-        )
-        group.add_argument(
-            "--manifest-dir-ch0",
-            type=Path,
-            default=None,
-            help="Path to channel 0/A manifest directory.",
-        )
-        group.add_argument(
-            "--manifest-dir-ch1",
-            type=Path,
-            default=None,
-            help="Path to channel 1/B manifest directory.",
         )
         group.add_argument(
             "--smoothconv-fbank-dir", type=Path,
@@ -450,42 +341,12 @@ class DualAsrFbankDataModule:
         group.add_argument("--max-duration", type=float, default=200.0)
         group.add_argument("--bucketing-sampler", type=str2bool, default=True)
         group.add_argument("--num-buckets", type=int, default=30)
-        group.add_argument(
-            "--concatenate-cuts",
-            type=str2bool,
-            default=False,
-            help="Not recommended for dual-channel paired cuts; keep False unless you implement paired concatenation.",
-        )
-        group.add_argument("--duration-factor", type=float, default=1.0)
-        group.add_argument("--gap", type=float, default=1.0)
-        group.add_argument("--on-the-fly-feats", type=str2bool, default=False)
         group.add_argument("--shuffle", type=str2bool, default=True)
         group.add_argument("--drop-last", type=str2bool, default=True)
         group.add_argument("--return-cuts", type=str2bool, default=False)
         group.add_argument("--num-workers", type=int, default=2)
         group.add_argument("--enable-spec-aug", type=str2bool, default=True)
         group.add_argument("--spec-aug-time-warp-factor", type=int, default=80)
-        group.add_argument(
-            "--enable-musan",
-            type=str2bool,
-            default=False,
-            help="Disabled in this dual-channel version unless you implement paired CutMix.",
-        )
-
-    @property
-    def manifest_dir_ch0(self) -> Path:
-        return self.args.manifest_dir_ch0 or self.args.manifest_dir
-
-    @property
-    def manifest_dir_ch1(self) -> Path:
-        if self.args.manifest_dir_ch1 is None:
-            raise ValueError("Please set --manifest-dir-ch1 for dual-channel training.")
-        return self.args.manifest_dir_ch1
-
-    def _input_strategy(self):
-        if self.args.on_the_fly_feats:
-            return OnTheFlyFeatures(Fbank(FbankConfig(num_mel_bins=80)))
-        return PrecomputedFeatures()
 
     def _input_transforms(self, train: bool, frame_labels: bool = False):
         input_transforms = []
@@ -511,40 +372,23 @@ class DualAsrFbankDataModule:
         return input_transforms
 
     def _make_dataset(self, cuts_ch1: CutSet, train: bool, frame_labels: bool = False):
-        if self.args.concatenate_cuts:
-            logging.warning(
-                "--concatenate-cuts is ignored in the simple dual-channel dataset. "
-                "Concatenation must be paired across both channels."
-            )
-        if self.args.enable_musan:
-            logging.warning(
-                "--enable-musan is ignored in the simple dual-channel dataset. "
-                "CutMix must be applied pairwise to both channels."
-            )
-        if self.smoothconv_fbank_dir is not None:
-            raw = getattr(self.args, "use_raw_wav", False)
-            return SmoothConvWindowDataset(
-                cuts_ch1, [] if raw else self._input_transforms(train, frame_labels),
-                self.args.return_cuts,
-                use_raw_wav=raw, sample_rate=getattr(self.args, "sample_rate", 16000),
-            )
-        return DualChannelK2SpeechRecognitionDataset(
-            cuts_ch1=cuts_ch1,
-            input_strategy=self._input_strategy(),
-            input_transforms=self._input_transforms(train=train),
-            return_cuts=self.args.return_cuts,
+        raw = getattr(self.args, "use_raw_wav", False)
+        cr = train and getattr(self.args, "use_cr_ctc", False)
+        return SmoothConvWindowDataset(
+            cuts_ch1, [] if raw else self._input_transforms(train, frame_labels or cr),
+            self.args.return_cuts,
+            use_cr_ctc=cr and not raw and self.args.enable_spec_aug,
+            use_raw_wav=raw, sample_rate=getattr(self.args, "sample_rate", 16000),
         )
 
     def train_dataloaders(
         self,
         cuts_train: Tuple[CutSet, CutSet],
         sampler_state_dict: Optional[Dict[str, Any]] = None,
-        cuts_musan: Optional[CutSet] = None,
     ) -> DataLoader:
         
         cuts_ch0, cuts_ch1 = cuts_train
-        frame_labels = self.smoothconv_fbank_dir is not None and any(
-            "vad_25hz" in cut.custom or "vap_25hz" in cut.custom for cut in cuts_ch0)
+        frame_labels = self.activity_frame_timing is not None
         train = self._make_dataset(cuts_ch1, train=True, frame_labels=frame_labels)
 
         if self.args.bucketing_sampler:
@@ -577,50 +421,27 @@ class DualAsrFbankDataModule:
         )
 
     def valid_dataloaders(self, cuts_valid: Tuple[CutSet, CutSet]) -> DataLoader:
-        cuts_ch0, cuts_ch1 = cuts_valid
-        validate = self._make_dataset(cuts_ch1, train=False)
-        valid_sampler = DynamicBucketingSampler(
-            cuts_ch0,
-            max_duration=self.args.max_duration,
-            shuffle=False,
-        )
-        return DataLoader(
-            validate,
-            sampler=valid_sampler,
-            batch_size=None,
-            num_workers=self.args.num_workers,
-            persistent_workers=False,
-        )
+        return self._eval_dataloader(cuts_valid)
 
     def test_dataloaders(self, cuts: Tuple[CutSet, CutSet]) -> DataLoader:
-        cuts_ch0, cuts_ch1 = cuts
-        test = self._make_dataset(cuts_ch1, train=False)
-        sampler = DynamicBucketingSampler(
-            cuts_ch0,
-            max_duration=self.args.max_duration,
-            shuffle=False,
-        )
+        return self._eval_dataloader(cuts)
+
+    def _eval_dataloader(self, cuts):
+        ch0, ch1 = cuts
         return DataLoader(
-            test,
+            self._make_dataset(ch1, train=False),
             batch_size=None,
-            sampler=sampler,
+            sampler=DynamicBucketingSampler(ch0, max_duration=self.args.max_duration, shuffle=False),
             num_workers=self.args.num_workers,
         )
 
     def _load_pair(self, split: str) -> Tuple[CutSet, CutSet]:
-        if self.smoothconv_fbank_dir is not None:
-            directory = (getattr(self.args, "activity_manifest_dir", None)
-                         or self.smoothconv_fbank_dir.parent)
-            return load_smoothconv_windows(
-                self.smoothconv_fbank_dir, split, directory / f"vad_{split}.jsonl.gz",
-                self.activity_frame_timing, self.args.window_duration,
-                self.args.window_hop, self.args.window_snap,
-                boundary_delay_ms=getattr(self.args, "boundary_delay_ms", 0.0))
-        filename = f"reazonspeech_cuts_{split}.jsonl.gz"
-        logging.info(f"Loading dual-channel {split} cuts")
-        cuts_ch0 = load_manifest_lazy(self.manifest_dir_ch0 / filename)
-        cuts_ch1 = load_manifest_lazy(self.manifest_dir_ch1 / filename)
-        return cuts_ch0, cuts_ch1
+        directory = (getattr(self.args, "activity_manifest_dir", None)
+                     or self.smoothconv_fbank_dir.parent)
+        return load_smoothconv_windows(
+            self.smoothconv_fbank_dir, split, directory / f"vad_{split}.jsonl.gz",
+            self.activity_frame_timing, self.args.window_duration,
+            self.args.window_hop, self.args.window_snap)
 
     @lru_cache()
     def train_cuts(self) -> Tuple[CutSet, CutSet]:

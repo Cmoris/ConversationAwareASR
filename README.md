@@ -1,6 +1,6 @@
 # ConversationAwareASR · 双通道语音识别与话轮分类
 
-模型接收时间对齐的双轨音频，经过共享 Encoder 和跨轨交互后，分别输出两轨带话轮标记的转写和逐帧 VAD，并联合预测双轨 VAP。训练样本是从整段录音上滑动切出的约 20 秒窗口，两轨同时提供转写和活动监督。话轮类别不再由单独的分类头预测，而是作为特殊 token 写在每段转写之后，由 ASR 一并输出。
+双通道 v3 使用共享的 Zipformer 或 Zapformer 编码器，两轨各自保留声学表示和 RNN-T 解码前缀。交互分支负责事件门控、四类 Turn、双轨 VAD、联合 VAP 和事件级 Floor。训练继续使用现有双轨清单、Fbank 和词表。
 
 本文覆盖 [数据构建](#数据构建)、[模型架构](#模型架构)、[训练流程](#训练流程) 和 [解码与评估](#解码与评估)。已有整段 Fbank、VAD 清单和词表时，可直接从训练开始。
 
@@ -251,19 +251,21 @@ WAV 模式仍读取窗口清单中的录音路径、窗口边界和标签，直�
 | `CrossChannelInteraction` | 25 Hz 下每帧读取两轨 `[t − L, t]` 的历史 | `--use-local-context`、`--interaction-layers 4`、`--interaction-heads 4`、`--interaction-left-context 200`（8 秒） |
 | `LongContextBranch` | 每 5 帧平均为一个块，每帧只读已完整的块 | `--use-long-context`、`--long-context-pool 5`（0 关闭）、`--long-context-blocks 150`（30 秒） |
 
-ASR 和 VAD 任务头逐轨计算，VAP 任务头按物理轨顺序拼接表示并输出 256 类。话轮信息只通过 ASR 输出的标记 token 体现，没有单独的 Turn 或 Boundary 任务头。
+文字和 blank 使用本轨 H 与原始 Transducer 前缀计算。事件分支读取 H、交互表示 Z 和当前预测网络投影，让 RNN-T 在同一时刻发射 Turn 后可以转向 blank。普通 Token 的条件分布乘以 1−g，四类 Turn 的条件分布乘以 g。门控偏置按词表大小初始化。默认训练脚本保留原始 Transducer。若需按 v3 文档使用纯 CTC，可追加 `--use-transducer false --use-ctc true`。原始 simple RNN-T 仍用于剪枝与辅助训练，门控用于 pruned RNN-T、可选 CTC 和推理。CTC 分支不读取前缀。
+
+数据清单中的 `<seg>` 表示缺少 Turn。v3 保留这类片段的文字，从训练和评测目标去掉占位符，并禁止解码输出它。VAD 按轨独立预测，VAP 按 A、B 固定顺序输出 256 类。Floor 以事件轨为第一输入预测自己和对方，再映射回 A、B。
 
 ## 训练流程
 
 ### 启动与切换实验
 
-[dual_channel_asr_train.py](dual_channel_asr_train.py) 是双通道训练入口。[训练脚本](scripts/dual_channel_asr_train.sh) 使用单进程、因果 Zipformer-L、Fbank、20 秒窗口和每批 100 秒时长预算，从第 1 轮开始训练 60 轮，并开启两个跨轨分支以及 VAD、VAP 损失。脚本不接受命令行参数，切换实验时直接修改脚本中的参数，例如：
+[训练脚本](scripts/dual_channel_asr_train.sh) 默认使用严格流式 Zapformer、RNN-T、20 秒窗口、每批 200 秒预算和 60 轮训练。运行 `bash scripts/dual_channel_asr_train.sh`，附加参数可覆盖脚本默认值。输出目录为 `zapformer_smooth/exp_v3`。训练和解码仅支持带事件门控与 Floor 头的 v3 检查点。升级旧实验时请使用新目录从第 1 轮训练。验证时会打印一条有标注声道的参考和预测。
 
 | 实验 | 修改的参数 |
 |---|---|
-| Zapformer + 部分 RoPE | `--encoder-type zapformer --positional-embedding rope --partial-rotary-factor 0.5`，删掉四行 Zipformer 尺寸参数 |
-| WAV 输入 + 绝对位置编码 | `--use-raw-wav true --positional-embedding absolute`，适当降低 `--max-duration` |
-| 非因果 Encoder | `--causal false` |
+| Zipformer | `--encoder-type zipformer --strict-streaming false --chunk-size 32`，按需调整层数和下采样 |
+| WAV 输入 + 绝对位置编码 | `--strict-streaming false --use-raw-wav true --positional-embedding absolute`，适当降低 `--max-duration` |
+| 非因果 Encoder | `--strict-streaming false --causal false` |
 | 多卡 | `--world-size N`，需要足够的可见 GPU 和 NCCL |
 
 每个实验使用独立 `--exp-dir`，避免覆盖已有权重。
@@ -280,25 +282,28 @@ ASR 和 VAD 任务头逐轨计算，VAP 任务头按物理轨顺序拼接表示�
 总损失按以下形式组合，未开启的项省略。
 
 ```text
-L = w_simple × L_simple_RNNT + w_pruned × L_pruned_RNNT + w_ctc × L_CTC
-  + B × (w_boundary × L_Boundary + w_vad × L_VAD + w_vap × L_VAP)
+L = w_simple × L_simple_RNNT + w_pruned × L_pruned_RNNT + w_ctc × L_CTC + w_cr × L_CR
+  + B × (w_floor × L_Floor + w_vad × L_VAD + w_vap × L_VAP)
 ```
 
-`B` 是批次内的窗口数。边界、VAD 和 VAP 在有效帧上求均值后乘以 `B`，默认权重依次为 0.2、0.2 和 0.3。边界标签从现有片段结束时间在线生成，无需重建清单或 Fbank。结束点加 `--boundary-delay-ms` 后落到第一个可用的编码器帧，窗外、未知区间和同轨同帧碰撞使用忽略掩码。
+`B` 是窗口数。Floor、VAD 和 VAP 的平均损失乘以 `B`，默认权重依次为 0.2、0.2 和 0.3。训练按标注结束点映射到首个可用编码帧监督 Floor。未知持有者、冲突和同轨同帧碰撞忽略。
 
 | 任务 | 控制参数 | 默认行为 |
 |---|---|---|
 | RNN-T | `--use-transducer true` | 前 2,000 步 simple 权重从 1 降至 0.5，pruned 权重从 0.1 升至 1 |
 | CTC | `--use-ctc true` | 默认关闭。联合训练权重 0.2。若同时指定 `--use-transducer false`，CTC 权重为 1 |
-| 边界 | `--use-boundary true`、`--boundary-loss-scale 0.2`、`--boundary-pos-weight 5` | 逐轨加权 BCE，默认确认延迟为 0 ms |
+| CR-CTC | `--use-cr-ctc true --cr-loss-scale 0.2` | 仅训练时开启，自动启用 CTC。两份增强视图共享同一时间轴，同轨有效帧做双向 KL |
+| Floor | `--floor-loss-scale 0.2` | 仅在有效事件位置计算相对归属交叉熵 |
 | 窗口 | `--window-duration 20`、`--window-hop 10`、`--window-snap 2` | 见[双人筛选与滑窗](#3-双人筛选与滑窗) |
 | Zapformer 内部辅助梯度 | `--aux-loss-scale 0.05` | 在反向传播中注入，超过 2,000 步后倍率降至原来的四分之一 |
+
+开启 CR-CTC 联合训练可运行 `bash scripts/dual_channel_asr_train.sh --use-cr-ctc true --exp-dir zapformer_smooth/exp_v3_cr`。两份视图分别对双轨 Fbank 做 SpecAugment，关闭时间扭曲。原始波形或关闭 SpecAugment 时依靠模型内部的随机扰动。序列损失按两份视图取平均，帧标签损失按有效位置取平均。验证与解码使用单份输入。双份前向会增加显存占用，可通过 `--max-duration` 调整批次预算。
 
 ### 保存与恢复
 
 实验目录下的 `epoch-N.pt` 保存模型、训练配置、优化器和调度器等状态。训练循环会在验证间隔或轮末验证，并维护 `best-train-loss.pt` 和 `best-valid-loss.pt`。最佳验证损失与最低 CER 或最低标记错误率可能对应不同轮次。
 
-续训时把脚本中的 `--start-epoch` 改为已有最大轮次加 1，其余参数保持不变。续训需保留原实验的模型、位置编码、词表、窗口和输入配置。当前配对采样器只支持按轮恢复，不能使用 `--start-batch` 精确恢复到轮内某一批。
+续训时把脚本中的 `--start-epoch` 改为已有最大轮次加 1，其余参数保持不变。续训需保留原实验的模型、位置编码、词表、窗口和输入配置。当前配对采样器只支持按轮恢复，轮内检查点可用于推理。
 
 ## 解码与评估
 
@@ -314,8 +319,8 @@ python dual_decode.py --exp-dir zipformer/exp --epoch 30 --avg 5 --split test
 # 单段双声道文件，将物理通道 1 排在输入首位
 python dual_decode.py --checkpoint zipformer/exp/best-valid-loss.pt --wav example.wav
 
-# 方案 C，按完整会话增量确认事件
-python dual_streaming_decode.py --exp-dir zapformer_smooth/exp_floor --split test --decoding-method greedy_search
+# v3，按完整会话增量确认事件
+python dual_streaming_decode.py --exp-dir zapformer_smooth/exp_v3 --split test --decoding-method greedy_search
 ```
 
 换机器后可以给 Bash 启动脚本传入本机的检查点、词表和 Fbank 路径。脚本会将每条录音的最终 JSON 打印到终端，逐轨文本在 `lanes[0].text` 和 `lanes[1].text`，正式提交的正文在 `asr_delta`。
@@ -330,9 +335,11 @@ RNN-T 支持 `greedy_search` 和 `modified_beam_search`，训练过 CTC 头时�
 
 离线解码按窗口进行。流式解码默认连续回放每条完整录音，`--no-continuous` 可改用窗口。Fbank 路径默认读取检查点中的配置，可通过 `--smoothconv-fbank-dir` 覆盖，VAD 清单目录可用 `--activity-manifest-dir` 指定。
 
-方案 C 的训练脚本使用严格因果的 Fbank Zapformer 和 RNN-T，流式解码默认用 greedy search。每次声学更新消耗两个 50 Hz 帧，整个声学块在同一个 40 ms 决策点结束。单文件模式以 80 ms 读取 16 kHz 双轨 WAV，首个模型决策的声学观察点为 117.5 ms。前端、声学编码器、两级跨轨交互和 RNN-T 解码器按会话保留状态。CTC 仍可显式启用。现有非因果、原始波形和 Beam 解码可继续用于转写预览。旧检查点若没有边界头，需要训练带边界头的新检查点以确认事件。
+v3 的训练脚本使用严格因果的 Fbank Zapformer 和 RNN-T，流式解码默认用 greedy search。每次声学更新消耗两个 50 Hz 帧，整个声学块在同一个 40 ms 决策点结束。单文件模式以 80 ms 读取 16 kHz 双轨 WAV，首个模型决策的声学观察点为 117.5 ms。前端、声学编码器、两级跨轨交互和 RNN-T 解码器按会话保留状态。CTC 仍可显式启用。现有非因果、原始波形和 Beam 解码可继续用于转写预览。
 
-流式结果的 `events` 只包含本次确认的事件。事件含 `speaker`、`turn_state`、`end_ms`、`floor_holder` 和 `asr_delta`。`tag_frame_ms` 是标记的编码器帧时刻，`tag_emitted_ms` 是标记所在的包可用时刻，`emitted_ms` 是确认事件的输出时刻，三者共用音频时钟。按声学结束点归约，附和只发事件，实质发言才提交正文。用 `--boundary-threshold` 和 `--turn-match-ms` 调边界阈值和配对窗口，默认分别为 0.5 和 200 ms。`--final-only` 在最后一行汇总已确认事件。
+流式结果的 `events` 只包含本次确认的事件。稳定前缀出现 Turn 时闭合本轨片段，另一轨继续积累。事件包含 `speaker`、`turn_state`、`segment_text`、`floor_probs`、`floor_holder` 和 `asr_delta`。实质发言提交正文并更新持有者，附和保留片段、沿用原持有者，首次附和的持有者为空。同帧双方实质发言时标记冲突，持有者未知。未闭合文本仍保留在 `lanes`。Floor 概率只供参考。
+
+`end_ms` 和 `tag_frame_ms` 使用 Turn 发射帧，`tag_emitted_ms` 和 `emitted_ms` 记录包可用和事件发布时刻。`--final-only` 在最后一行汇总事件。重算前缀的预览模式仅在最终结果提交事件。
 
 默认结果位于检查点所在目录的 `offline/` 或 `streaming/` 子目录。也可用 `--output-dir` 指定独立路径。
 
@@ -348,7 +355,7 @@ RNN-T 支持 `greedy_search` 和 `modified_beam_search`，训练过 CTC 头时�
 ```powershell
 python -m unittest model.test_position_embedding
 python -m model.encoders.test_dual_encoders
-python -m unittest dataprocessing.test_preparedata test_dual_decode
+python -m unittest dataprocessing.test_preparedata test_dual_decode test_dual_stream test_dual_v3
 ```
 
 这些测试覆盖位置编码、两种前端与 Encoder 的联合训练、短句、缓存及解码文件输出。使用小模型验证计算流程，识别效果需要用正式训练权重评估。

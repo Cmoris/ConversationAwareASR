@@ -7,7 +7,7 @@ python dual_channel_asr_train.py \
   --num-epochs 60 \
   --start-epoch 1 \
   --use-fp16 false \
-  --exp-dir zapformer_smooth/exp_floor \
+  --exp-dir zapformer_smooth/exp_v3 \
   --max-duration 200 \
   --drop-last false \
   --causal true \
@@ -39,4 +39,5 @@ python dual_channel_asr_train.py \
   --window-snap 2 \
   --vad-loss-scale 0.2 \
   --vap-loss-scale 0.3 \
-  --boundary-loss-scale 0.2
+  --floor-loss-scale 0.2 \
+  "$@"

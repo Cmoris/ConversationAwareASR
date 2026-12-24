@@ -36,6 +36,8 @@ def small_model(name="zipformer", raw=False, causal=True, position="relative", s
     ])))
     p.update(feature_dim=80, feature_grad_mult=0.1, blank_id=0, vocab_size=5000, lang_type="bpe", lang=Path("dataprocessing/bpe"),
              use_raw_wav=raw, feature_enc_layers=[(8, 10, 5)] + [(8, 3, 2)] * 4 + [(8, 2, 2)] * 2)
+    from dual_channel_asr_train import configure_turn_vocab
+    configure_turn_vocab(p, Tokenizer.load(p.lang, p.lang_type))
     return offline.get_model(p).eval(), p
 
 

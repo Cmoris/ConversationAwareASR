@@ -34,10 +34,7 @@ class DualAsrModelWav(DualAsrModelFbank):
         interaction_layers: int = 4,
         interaction_heads: int = 4,
         interaction_left_context: int = 200,
-        long_context_pool: int = 5,
-        long_context_blocks: int = 150,
         use_local_context: bool = True,
-        use_long_context: bool = True,
         turn_ids=None,
         segment_id=None,
         feature_grad_mult: float = 0.1,
@@ -57,10 +54,7 @@ class DualAsrModelWav(DualAsrModelFbank):
             interaction_layers=interaction_layers,
             interaction_heads=interaction_heads,
             interaction_left_context=interaction_left_context,
-            long_context_pool=long_context_pool,
-            long_context_blocks=long_context_blocks,
             use_local_context=use_local_context,
-            use_long_context=use_long_context,
             turn_ids=turn_ids, segment_id=segment_id,
         )
         if feature_enc_layers is None:

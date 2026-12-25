@@ -29,16 +29,11 @@ python dual_channel_asr_train.py \
   --num-encoder-layers "$num_encoder_layers" \
   --downsampling-factor 1,2,2,2,2,2 \
   --use-local-context true \
-  --use-long-context true \
   --interaction-layers 4 \
   --interaction-heads 4 \
   --interaction-left-context 200 \
-  --long-context-pool 5 \
-  --long-context-blocks 150 \
   --window-duration 20 \
   --window-hop 10 \
   --window-snap 2 \
-  --vad-loss-scale 0.2 \
-  --vap-loss-scale 0.3 \
   --floor-loss-scale 0.2 \
   "$@"

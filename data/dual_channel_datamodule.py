@@ -22,7 +22,7 @@ from lhotse.dataset.collation import collate_features
 from lhotse.utils import fastcopy
 from torch.utils.data import DataLoader
 
-from dataprocessing.annotate_vad_vap import ActivityLabels, IGNORE
+from dataprocessing.annotate_vad_vap import IGNORE
 from dataprocessing.preparedata import lane_piece, TURN_CLASSES
 
 # Window edges are rounded to 10 ms; segment edges within this distance count as inside.
@@ -115,7 +115,9 @@ def load_smoothconv_windows(feature_dir: Path, split: str, vad_path: Path, frame
     """Cut two-speaker recordings into aligned windows with per-lane targets and labels.
 
     Only recordings with one distinct labelled speaker per physical channel are used.
-    The channel 0 window carries custom lane_text, asr_valid, vad_25hz and vap_25hz.
+    The channel 0 window carries custom lane_text, asr_valid and floor_labels.
+    The VAD manifest only locates unannotated speech: it masks ASR targets and
+    steers window boundaries.
     """
     lanes = ({}, {})
     speakers = defaultdict(lambda: (set(), set()))
@@ -193,20 +195,17 @@ def load_smoothconv_windows(feature_dir: Path, split: str, vad_path: Path, frame
             unexplained.append(np.concatenate(([0], np.cumsum(unknown))))
         busy = merge_intervals(busy)
 
-        labels = ActivityLabels(vad, num_samples, rate) if frame_timing else None
         spans = [(0.0, duration)] if whole_recordings else window_spans(
             duration, busy, window, hop, tolerance)
         for start, end in spans:
             texts, valids = zip(*(lane_window_target(pieces[c], start, end, unexplained[c])
                                   for c in (0, 1)))
             custom = {"lane_text": list(texts), "asr_valid": list(valids)}
-            if labels is not None:
+            if frame_timing is not None:
                 first_sample = round(start * rate)
                 end_sample = round(end * rate)
                 first = round(frame_timing[0] * rate)
                 step = round(frame_timing[1] * rate)
-                custom.update(labels.for_cut(
-                    first_sample, end_sample - first_sample, first, step))
                 custom["floor_labels"] = floor_targets(
                     pair, first_sample, end_sample, rate, first, step)
             window_id = rec_id if whole_recordings else f"{rec_id}/{start:.2f}-{end:.2f}"
@@ -295,15 +294,6 @@ class SmoothConvWindowDataset:
             batch["cr_inputs"] = second
         if self.return_cuts:
             batch["cuts"] = cuts
-        if any("vad_25hz" in meta or "vap_25hz" in meta for meta in metadata):
-            vad = [torch.as_tensor(meta.get("vad_25hz", []), dtype=torch.float32).reshape(-1, 2)
-                   for meta in metadata]
-            vap = [torch.as_tensor(meta.get("vap_25hz", []), dtype=torch.long)
-                   for meta in metadata]
-            batch["vad_labels"] = torch.nn.utils.rnn.pad_sequence(
-                vad, batch_first=True, padding_value=IGNORE).transpose(1, 2)
-            batch["vap_labels"] = torch.nn.utils.rnn.pad_sequence(
-                vap, batch_first=True, padding_value=IGNORE)
         if any("floor_labels" in meta for meta in metadata):
             floors = [torch.as_tensor(meta.get("floor_labels", []), dtype=torch.long).reshape(-1, 2)
                       for meta in metadata]

@@ -78,7 +78,7 @@ def show_batch(batch, max_samples, frame_timing, sample_rate, preview):
             samples = round(duration_ms * sample_rate / 1000)
             frames = max(0, 1 + (samples - first) // step)
             print(f"      label frames={frames}")
-            for name in ("floor_labels", "vad_labels", "vap_labels"):
+            for name in ("floor_labels",):
                 if name not in batch:
                     continue
                 labels = batch[name][i, ..., :frames]
@@ -100,7 +100,7 @@ def main():
     parser.add_argument("--max-samples", type=int, default=4)
     parser.add_argument("--preview", type=int, default=8, help="Number of values to preview")
     parser.add_argument("--with-activity", type=str2bool, default=True,
-                        help="Show Floor, VAD and VAP labels aligned as in training")
+                        help="Show Floor labels aligned as in training")
     parser.add_argument("--encoder-type", choices=["zapformer", "zipformer"], default="zapformer")
     parser.add_argument("--causal", type=str2bool, default=True)
     parser.add_argument("--strict-streaming", type=str2bool, default=True)

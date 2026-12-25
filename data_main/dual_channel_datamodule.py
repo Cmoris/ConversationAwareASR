@@ -1,14 +1,11 @@
 import argparse
 from collections import defaultdict
-import gzip
 import inspect
-import json
 import logging
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, Optional, Tuple
 
-import numpy as np
 import torch
 from lhotse import CutSet
 from lhotse.dataset import (
@@ -20,12 +17,11 @@ from lhotse.dataset.collation import collate_features
 from lhotse.utils import fastcopy
 from torch.utils.data import DataLoader
 
-from dataprocessing_main.annotate_vad_vap import ActivityLabels, IGNORE
+from dataprocessing_main.annotate_vad_vap import IGNORE
 from dataprocessing_main.preparedata import lane_piece, TURN_CLASSES
 
 
-def load_smoothconv_segments(feature_dir: Path, split: str, vad_path: Path,
-                             frame_timing=None) -> Tuple[CutSet, CutSet]:
+def load_smoothconv_segments(feature_dir: Path, split: str, frame_timing=None) -> Tuple[CutSet, CutSet]:
     """Pair both physical channels at the exact bounds of each target supervision.
 
     The sampler uses channel 0, so its metadata describes the target even when
@@ -66,14 +62,6 @@ def load_smoothconv_segments(feature_dir: Path, split: str, vad_path: Path,
         if len(left) == len(right) == 1 and left != right
     }
 
-    vads = {}
-    if frame_timing is not None:
-        with gzip.open(vad_path, "rt", encoding="utf-8") as stream:
-            for line in stream:
-                item = json.loads(line)
-                if item["recording_id"] in recordings:
-                    vads[item["recording_id"]] = item
-
     if lanes[0].keys() != lanes[1].keys():
         raise ValueError(f"Unpaired segment IDs in {split_dir}")
     by_recording = defaultdict(list)
@@ -83,16 +71,6 @@ def load_smoothconv_segments(feature_dir: Path, split: str, vad_path: Path,
 
     segments = ([], [])
     for rec_id in sorted(recordings):
-        activity = None
-        if frame_timing is not None:
-            item = vads.get(rec_id)
-            if item is None:
-                raise ValueError(f"No VAD for {rec_id} in {vad_path}")
-            rate, num_samples = item["sample_rate"], item["num_samples"]
-            vad = np.asarray(item["vad_100hz"], dtype=np.int8).reshape(-1, 2)
-            activity = ActivityLabels(vad, num_samples, rate)
-            first, step = (round(value * rate) for value in frame_timing)
-
         for left in sorted(by_recording[rec_id], key=lambda cut: (cut.start, cut.id)):
             right = lanes[1][left.id]
             if (left.recording_id != right.recording_id or left.start != right.start
@@ -112,14 +90,14 @@ def load_smoothconv_segments(feature_dir: Path, split: str, vad_path: Path,
                 "lane_text": texts,
                 "asr_valid": valids,
             }
-            if activity is not None:
-                # Supervisions are segment-relative; VAD uses recording time.
-                start = round(left.start * rate)
-                end = round(left.end * rate)
-                custom.update(activity.for_cut(start, end - start, first, step))
+            if frame_timing is not None:
+                rate = left.recording.sampling_rate
+                first, step = (round(value * rate) for value in frame_timing)
+                samples = round(left.end * rate) - round(left.start * rate)
+                steps = max(0, 1 + (samples - first) // step)
                 # The target ends at the cut boundary. Use its last available
                 # decision for the floor event and mask the context channel.
-                floors = [[IGNORE, IGNORE] for _ in custom["vap_25hz"]]
+                floors = [[IGNORE, IGNORE] for _ in range(steps)]
                 holder = meta.get("floor_holder")
                 if (floors and meta.get("turn") in TURN_CLASSES
                         and not meta.get("floor_conflict") and holder in (0, 1)):
@@ -207,15 +185,6 @@ class SmoothConvSegmentDataset:
             batch["cr_inputs"] = second
         if self.return_cuts:
             batch["cuts"] = cuts
-        if any("vad_25hz" in meta or "vap_25hz" in meta for meta in metadata):
-            vad = [torch.as_tensor(meta.get("vad_25hz", []), dtype=torch.float32).reshape(-1, 2)
-                   for meta in metadata]
-            vap = [torch.as_tensor(meta.get("vap_25hz", []), dtype=torch.long)
-                   for meta in metadata]
-            batch["vad_labels"] = torch.nn.utils.rnn.pad_sequence(
-                vad, batch_first=True, padding_value=IGNORE).transpose(1, 2)
-            batch["vap_labels"] = torch.nn.utils.rnn.pad_sequence(
-                vap, batch_first=True, padding_value=IGNORE)
         if any("floor_labels" in meta for meta in metadata):
             floors = [torch.as_tensor(meta.get("floor_labels", []), dtype=torch.long).reshape(-1, 2)
                       for meta in metadata]
@@ -242,8 +211,6 @@ class DualAsrFbankDataModule:
             "--smoothconv-fbank-dir", type=Path,
             help="Directory with split/channel_N.jsonl.gz from compute_fbank.py",
         )
-        group.add_argument("--activity-manifest-dir", type=Path,
-                           help="Directory containing vad_<split>.jsonl.gz (default: Fbank parent)")
         group.add_argument("--max-duration", type=float, default=200.0)
         group.add_argument("--bucketing-sampler", type=str2bool, default=True)
         group.add_argument("--num-buckets", type=int, default=30)
@@ -348,11 +315,8 @@ class DualAsrFbankDataModule:
         return self._eval_dataloader((cuts, partners))
 
     def _load_pair(self, split: str) -> Tuple[CutSet, CutSet]:
-        directory = (getattr(self.args, "activity_manifest_dir", None)
-                     or self.smoothconv_fbank_dir.parent)
         return load_smoothconv_segments(
-            self.smoothconv_fbank_dir, split, directory / f"vad_{split}.jsonl.gz",
-            self.activity_frame_timing)
+            self.smoothconv_fbank_dir, split, self.activity_frame_timing)
 
     @lru_cache()
     def train_cuts(self) -> Tuple[CutSet, CutSet]:

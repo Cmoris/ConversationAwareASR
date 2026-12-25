@@ -1,5 +1,5 @@
 """V3 dual-lane ASR. Shared acoustic weights, independent text paths and
-causal interaction for Turn, Floor, VAD and VAP. RNN-T is the default.
+causal interaction for Turn and Floor. RNN-T is the default.
 """
 
 
@@ -171,19 +171,11 @@ def add_model_arguments(parser: argparse.ArgumentParser):
 
     parser.add_argument("--use-local-context", type=str2bool, default=True,
                         help="25 Hz short-term cross-channel interaction (ablation switch).")
-    parser.add_argument("--use-long-context", type=str2bool, default=True,
-                        help="5 Hz long-term block memory (ablation switch).")
     parser.add_argument("--interaction-layers", type=int, default=4,
                         help="Layers of the causal cross-channel interaction.")
     parser.add_argument("--interaction-heads", type=int, default=4)
     parser.add_argument("--interaction-left-context", type=int, default=200,
                         help="25 Hz interaction history in encoder frames (200 = 8 s).")
-    parser.add_argument("--long-context-pool", type=int, default=5,
-                        help="Encoder frames per long-context block (5 -> 5 Hz); 0 disables it.")
-    parser.add_argument("--long-context-blocks", type=int, default=150,
-                        help="Long-context history in blocks (150 = 30 s at 5 Hz).")
-    parser.add_argument("--vad-loss-scale", type=float, default=0.2)
-    parser.add_argument("--vap-loss-scale", type=float, default=0.3)
     parser.add_argument("--floor-loss-scale", type=float, default=0.2)
     parser.add_argument("--strict-streaming", type=str2bool, default=False,
                         help="Zero acoustic lookahead on the 40 ms output grid")
@@ -527,10 +519,7 @@ def get_model(params: AttributeDict) -> nn.Module:
         interaction_layers=params.interaction_layers,
         interaction_heads=params.interaction_heads,
         interaction_left_context=params.interaction_left_context,
-        long_context_pool=params.long_context_pool,
-        long_context_blocks=params.long_context_blocks,
         use_local_context=params.use_local_context,
-        use_long_context=params.use_long_context,
         turn_ids=params.turn_ids,
         segment_id=params.segment_id,
     )
@@ -723,21 +712,15 @@ def compute_loss(
             lm_scale=params.lm_scale,
             asr_valid=asr_valid,
             encoder_aux_loss_scale=aux_scale,
-            vad_labels=batch.get("vad_labels"),
-            vap_labels=batch.get("vap_labels"),
             floor_labels=batch.get("floor_labels"),
         )
         simple_loss = outputs["simple_loss"]
         pruned_loss = outputs["pruned_loss"]
         ctc_loss = outputs["ctc_loss"]
 
-        # Frame losses are means over valid labels; scale them per pair to
+        # The Floor loss is a mean over valid labels; scale it per pair to
         # match the summed sequence losses.
-        loss = features.size(0) * (
-            params.vad_loss_scale * outputs["vad_loss"]
-            + params.vap_loss_scale * outputs["vap_loss"]
-            + params.get("floor_loss_scale", 0.2) * outputs["floor_loss"]
-        )
+        loss = features.size(0) * params.get("floor_loss_scale", 0.2) * outputs["floor_loss"]
 
         if params.use_transducer:
             s = params.simple_loss_scale
@@ -766,8 +749,7 @@ def compute_loss(
 
     if use_cr_ctc:
         info["cr_loss"] = outputs["cr_loss"].detach().item()
-    for name in ("vad_loss", "vap_loss", "floor_loss"):
-        info[name] = outputs[name].detach().item() * features.size(0)
+    info["floor_loss"] = outputs["floor_loss"].detach().item() * features.size(0)
     info["asr_count"] = outputs["asr_count"]
     if not math.isfinite(info["loss"]):
         raise FloatingPointError(f"Non-finite loss for {batch.get('ids')}: {dict(info)}")
@@ -1358,7 +1340,7 @@ def main():
         parser.error("--warm-step must be nonnegative")
     if not args.use_transducer and not args.use_ctc:
         parser.error("Enable at least one ASR head with --use-transducer or --use-ctc")
-    for name in ("floor_loss_scale", "vad_loss_scale", "vap_loss_scale", "ctc_loss_scale",
+    for name in ("floor_loss_scale", "ctc_loss_scale",
                  "simple_loss_scale", "cr_loss_scale"):
         value = getattr(args, name)
         if not math.isfinite(value) or value < 0:

@@ -4,7 +4,6 @@ import numpy as np
 import torch
 from lhotse import Fbank, FbankConfig
 
-from dataprocessing.annotate_vad_vap import VAP_WEIGHTS
 from .turn_events import PrefixEvents
 
 
@@ -62,11 +61,6 @@ class StreamRecognition:
         self.frames = 0
         self.dialogue_state = None
         self.events = PrefixEvents(tokenizer)
-        self.activity = None
-        device = next(model.parameters()).device
-        codes = torch.arange(256, device=device)
-        bits = torch.as_tensor(VAP_WEIGHTS, device=device)
-        self.vap_bits = ((codes[:, None] & bits) != 0).float()
 
     def _tokens(self, lanes, event):
         if self.method == "ctc":
@@ -100,10 +94,6 @@ class StreamRecognition:
         out, self.dialogue_state = self.model.stream_dialogue(encoded, self.dialogue_state)
         if self.frame_sink is not None:
             self.frame_sink(out)
-        vap = out["vap_logits"][0, -1].float().softmax(-1) @ self.vap_bits
-        activity_time = min(available_ms, round(self.first_ms + (self.frames + encoded.size(2) - 1) * 40))
-        self.activity = dict(time_ms=activity_time, vad=out["vad_logits"][0, :, -1].sigmoid().tolist(),
-                             vap=vap.reshape(2, 4).tolist())
         new_tokens = [[], []]
         event = out["event"][0]
         floors = out["floor_logits"][0].float().softmax(-1).transpose(0, 1).tolist()
@@ -119,8 +109,7 @@ class StreamRecognition:
     def commit(self, available_ms):
         events = self.events.commit(available_ms)
         return dict(events=events, asr_delta="".join(e["asr_delta"] for e in events),
-                    floor_holder=self.events.floor,
-                    activity=self.activity)
+                    floor_holder=self.events.floor)
 
 
 def acoustic_caches(model, encoder_type, device):
@@ -162,7 +151,7 @@ class StrictStreamingSession:
                 raise ValueError("Audio packet offsets must be nonnegative")
             if (start_sample < consumed or self.closed) and end <= consumed:
                 return dict(final=self.closed, emitted_ms=self.clock_ms, token_deltas=[[], []],
-                            events=[], asr_delta="", activity=self.recognition.activity,
+                            events=[], asr_delta="",
                             floor_holder=self.recognition.events.floor)
             if start_sample != consumed:
                 raise ValueError("Audio packets must be contiguous")

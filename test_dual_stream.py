@@ -28,8 +28,7 @@ class TestDualStream(unittest.TestCase):
         first = 0.1775 if encoder == "zipformer" else 0.1175
         self.assertEqual(activity_frame_timing(params), (first, 0.04))
         params.update(chunk_size="2", left_context_frames="16", strict_streaming=True,
-                      use_ctc=True, use_transducer=False, interaction_left_context=5,
-                      long_context_blocks=2)
+                      use_ctc=True, use_transducer=False, interaction_left_context=5)
         self.assertEqual(activity_frame_timing(params), (0.1175, 0.04))
         model = get_model(params).eval()
         tokenizer = self.tokenizer()
@@ -57,9 +56,8 @@ class TestDualStream(unittest.TestCase):
             finally:
                 hook.remove()
             self.assertLess(session.features.size(1), 9)
-            local, (_, history) = session.recognition.dialogue_state
+            local = session.recognition.dialogue_state
             self.assertTrue(all(t.size(1) <= 5 for pair in local for t in pair))
-            self.assertLessEqual(history.size(2), 2)
             return torch.cat(outputs, dim=1)
 
         result = run(audio, 1280)

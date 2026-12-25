@@ -11,9 +11,6 @@ from .scaling import ScaledLinear
 from utils.utils import add_sos, make_pad_mask, torch_autocast
 
 
-VAP_CLASSES = 256  # 4 future bins x 2 channels, channel 0 in the high nibble
-
-
 class CrossChannelLayer(nn.Module):
     """Own-history self-attention, then partner-history cross-attention.
 
@@ -109,100 +106,6 @@ class CrossChannelInteraction(nn.Module):
         return current.unflatten(0, (batch, 2)), next_state
 
 
-class LongContextBranch(nn.Module):
-    """Low-rate (25 Hz / pool = 5 Hz) history of both lanes, (B, 2, U, C) -> (B, 2, U, C).
-
-    Every `pool` frames of each lane are averaged into one block. Frame t
-    reads only complete blocks, i.e. block j with pool*j + pool - 1 <= t,
-    and at most `history_blocks` of them, so a block result is never
-    written back to frames before its last frame. Each lane reads its own
-    and the partner's blocks, distinguished by learned role embeddings;
-    the weights are shared, so swapping the channels swaps the outputs.
-    Frames before the first complete block get a zero update.
-    """
-
-    def __init__(self, dim: int, num_heads: int = 4, pool: int = 5,
-                 history_blocks: int = 150, dropout: float = 0.1):
-        super().__init__()
-        self.pool = pool
-        self.history_blocks = history_blocks
-        self.block_proj = nn.Sequential(nn.Linear(dim, dim), nn.LayerNorm(dim))
-        self.role = nn.Parameter(torch.zeros(2, dim))  # own, partner
-        nn.init.normal_(self.role, std=0.02)
-        self.query_norm = nn.LayerNorm(dim)
-        self.attn = nn.MultiheadAttention(dim, num_heads, dropout=dropout, batch_first=True)
-        self.ff_norm = nn.LayerNorm(dim)
-        self.ff = nn.Sequential(
-            nn.Linear(dim, 4 * dim), nn.SiLU(), nn.Dropout(dropout), nn.Linear(4 * dim, dim)
-        )
-        self.dropout = nn.Dropout(dropout)
-
-    def forward(self, lanes: torch.Tensor) -> torch.Tensor:
-        batch, _, frames, dim = lanes.shape
-        num_blocks = frames // self.pool
-        if num_blocks == 0:
-            return lanes
-        blocks = lanes[:, :, :num_blocks * self.pool].unflatten(2, (num_blocks, self.pool))
-        blocks = self.block_proj(blocks.mean(dim=3))  # (B, 2, N, C)
-        own = blocks + self.role[0]
-        partner = blocks.flip(1) + self.role[1]
-        keys = torch.cat([own, partner], dim=2).flatten(0, 1)  # (2B, 2N, C)
-
-        t = torch.arange(frames, device=lanes.device)[:, None]
-        j = torch.arange(num_blocks, device=lanes.device)[None, :]
-        done = (t + 1) // self.pool  # complete blocks visible at frame t
-        allowed = j < done
-        if self.history_blocks > 0:
-            allowed &= j >= done - self.history_blocks
-        has_key = allowed.any(dim=1)  # (U,)
-        # Rows without a complete block see block 0; their output is zeroed.
-        allowed[:, 0] |= ~has_key
-        mask = ~allowed.repeat(1, 2)  # same rule for own and partner blocks
-
-        query = lanes.flatten(0, 1)
-        out = self.attn(self.query_norm(query), keys, keys, attn_mask=mask, need_weights=False)[0]
-        out = out * has_key[None, :, None].to(out.dtype)
-        query = query + self.dropout(out)
-        update = self.dropout(self.ff(self.ff_norm(query))) * has_key[None, :, None].to(out.dtype)
-        return (query + update).unflatten(0, (batch, 2))
-
-    def stream(self, lanes, state):
-        if self.history_blocks <= 0:
-            raise ValueError("Incremental long context requires a positive block limit")
-        batch, _, frames, _ = lanes.shape
-        if state is None:
-            state = (lanes[:, :, :0], lanes[:, :, :0])
-        partial, history = state
-        inputs = torch.cat((partial, lanes), dim=2)
-        complete = inputs.size(2) // self.pool
-        consumed = complete * self.pool
-        tail = inputs[:, :, consumed:].contiguous()
-        if complete:
-            projected = self.block_proj(inputs[:, :, :consumed].unflatten(
-                2, (complete, self.pool)).mean(dim=3))
-            blocks = torch.cat((history, projected), dim=2)
-        else:
-            blocks = history
-        if not blocks.size(2):
-            return lanes, (tail, blocks)
-        done = history.size(2) + (partial.size(2) + 1 + torch.arange(
-            frames, device=lanes.device)[:, None]) // self.pool
-        indices = torch.arange(blocks.size(2), device=lanes.device)[None, :]
-        allowed = (indices < done) & (indices >= done - self.history_blocks)
-        has_key = allowed.any(dim=1)
-        allowed[:, 0] |= ~has_key
-        keys = torch.cat((blocks + self.role[0], blocks.flip(1) + self.role[1]),
-                         dim=2).flatten(0, 1)
-        query = lanes.flatten(0, 1)
-        out = self.attn(self.query_norm(query), keys, keys,
-                        attn_mask=~allowed.repeat(1, 2), need_weights=False)[0]
-        gate = has_key[None, :, None].to(out.dtype)
-        query = query + out * gate
-        result = query + self.ff(self.ff_norm(query)) * gate
-        return result.unflatten(0, (batch, 2)), (
-            tail, blocks[:, :, -self.history_blocks:].contiguous())
-
-
 class DualAsrModelFbank(nn.Module):
     def __init__(
         self,
@@ -219,10 +122,7 @@ class DualAsrModelFbank(nn.Module):
         interaction_layers: int = 4,
         interaction_heads: int = 4,
         interaction_left_context: int = 200,
-        long_context_pool: int = 5,
-        long_context_blocks: int = 150,
         use_local_context: bool = True,
-        use_long_context: bool = True,
         turn_ids=None,
         segment_id=None,
     ):
@@ -270,18 +170,7 @@ class DualAsrModelFbank(nn.Module):
             encoder_dim, interaction_layers if use_local_context else 0,
             interaction_heads, interaction_left_context, dropout,
         )
-        self.long_context = (
-            LongContextBranch(encoder_dim, interaction_heads, long_context_pool,
-                              long_context_blocks, dropout)
-            if use_long_context and long_context_pool > 0 else None
-        )
         self.interaction_norm = nn.LayerNorm(encoder_dim)
-
-        def head(in_dim, out_dim):
-            return nn.Sequential(
-                nn.Linear(in_dim, encoder_dim), nn.SiLU(), nn.Dropout(dropout),
-                nn.Linear(encoder_dim, out_dim),
-            )
 
         if turn_ids is None or len(turn_ids) != 4 or len(set(turn_ids)) != 4:
             raise ValueError("Expected four distinct Turn IDs")
@@ -298,10 +187,6 @@ class DualAsrModelFbank(nn.Module):
         # Match a uniform vocabulary prior before the first update.
         nn.init.constant_(self.event_gate.bias, math.log(4 / (vocab_size - len(excluded))))
         self.turn_head = nn.Linear(encoder_dim, 4)
-        self.vad_head = head(encoder_dim, 1)
-        # VAP reads both lanes in physical order; swap the label nibbles
-        # together with the channels.
-        self.vap_head = head(2 * encoder_dim, VAP_CLASSES)
 
     def token_scores(self, logits, event, prefix=None):
         """Normalized v3 scores. The predictor distinguishes successive RNN-T
@@ -521,14 +406,11 @@ class DualAsrModelFbank(nn.Module):
           lanes: (B, 2, U, C) encoder outputs in physical channel order.
           lengths: (B,) valid frames, shared by both lanes.
         Returns a dict with
-          encoder_out (B, 2, U, C) for the shared ASR heads, lengths (B,),
-          vad_logits (B, 2, U), vap_logits (B, U, 256).
+          encoder_out (B, 2, U, C) for the shared ASR heads, event (B, 2, U, C),
+          floor_logits (B, 2, U, 2), lengths (B,).
         """
         padding = make_pad_mask(lengths, lanes.size(2)).to(lanes.device)
-        z = self.interaction(lanes)
-        if self.long_context is not None:
-            z = self.long_context(z)
-        z = self.interaction_norm(z)
+        z = self.interaction_norm(self.interaction(lanes))
         z = z.masked_fill(padding[:, None, :, None], 0.0)
         return self.dialogue_heads(z, lengths, lanes.masked_fill(padding[:, None, :, None], 0.0))
 
@@ -537,20 +419,15 @@ class DualAsrModelFbank(nn.Module):
             "encoder_out": lanes,
             "event": self.event_input(torch.cat((lanes, z), dim=-1)),
             "floor_logits": self.floor_head(torch.cat((z, z.flip(1)), dim=-1)),
-            "vad_logits": self.vad_head(z).squeeze(-1),
-            "vap_logits": self.vap_head(torch.cat([z[:, 0], z[:, 1]], dim=-1)),
             "lengths": lengths,
         }
 
     def stream_dialogue(self, lanes, state=None):
         if self.training:
             raise RuntimeError("Streaming requires evaluation mode")
-        local, long = state if state is not None else (None, None)
-        z, local = self.interaction.stream(lanes, local)
-        if self.long_context is not None:
-            z, long = self.long_context.stream(z, long)
+        z, state = self.interaction.stream(lanes, state)
         lengths = lanes.new_full((lanes.size(0),), lanes.size(2), dtype=torch.long)
-        return self.dialogue_heads(self.interaction_norm(z), lengths, lanes), (local, long)
+        return self.dialogue_heads(self.interaction_norm(z), lengths, lanes), state
 
     def encode_for_inference(self, x, x_lens) -> dict:
         """(B, 2, T, F) inputs -> outputs of :meth:`forward_dialogue`."""
@@ -576,8 +453,6 @@ class DualAsrModelFbank(nn.Module):
         lm_scale: float = 0.0,
         asr_valid: Optional[torch.Tensor] = None,
         encoder_aux_loss_scale: float = 0.0,
-        vad_labels: Optional[torch.Tensor] = None,
-        vap_labels: Optional[torch.Tensor] = None,
         floor_labels: Optional[torch.Tensor] = None,
         use_cr_ctc: bool = False,
         cr_inputs: Optional[torch.Tensor] = None,
@@ -588,9 +463,9 @@ class DualAsrModelFbank(nn.Module):
           y: ragged transcripts with 2B rows ordered b0c0, b0c1, ...; a valid
             lane may have an empty transcript (no speech in the window).
           asr_valid: (B, 2) lanes whose transcript is complete.
-          vad_labels: (B, 2, U) and vap_labels: (B, U) frame labels at the
-            encoder frame rate with -100 ignored.
-        Returns a dict of losses (ASR summed, VAD/VAP averaged over valid
+          floor_labels: (B, 2, U) frame labels at the encoder frame rate with
+            -100 ignored.
+        Returns a dict of losses (ASR summed, Floor averaged over valid
         labels) and counters.
         """
         if use_cr_ctc:
@@ -622,22 +497,15 @@ class DualAsrModelFbank(nn.Module):
         valid = ~make_pad_mask(lengths, frames).to(device)
         valid = valid[:, None, :].expand(-1, 2, -1)  # (B, 2, U)
 
-        def frame_loss(logits, labels, binary=False):
-            if labels is None:
-                return logits.sum() * 0.0
+        floor_logits = out["floor_logits"]
+        floor_loss = floor_logits.sum() * 0.0
+        if floor_labels is not None:
             if use_cr_ctc:
-                labels = torch.cat((labels, labels))
-            labels = self._fit_frames(labels.to(device), frames)
-            keep = (labels != -100) & (valid if labels.ndim == 3 else valid[:, 0])
-            if not keep.any():
-                return logits.sum() * 0.0
-            if binary:
-                return F.binary_cross_entropy_with_logits(logits[keep].float(), labels[keep].float())
-            return F.cross_entropy(logits[keep].float(), labels[keep].long())
-
-        vad_loss = frame_loss(out["vad_logits"], vad_labels, binary=True)
-        vap_loss = frame_loss(out["vap_logits"], vap_labels)
-        floor_loss = frame_loss(out["floor_logits"], floor_labels)
+                floor_labels = torch.cat((floor_labels, floor_labels))
+            floor_labels = self._fit_frames(floor_labels.to(device), frames)
+            keep = (floor_labels != -100) & valid
+            if keep.any():
+                floor_loss = F.cross_entropy(floor_logits[keep].float(), floor_labels[keep].long())
         event = out["event"].flatten(0, 1)
         encoder_out = out["encoder_out"].flatten(0, 1)
         encoder_out_lens = lengths.repeat_interleave(2)
@@ -691,8 +559,6 @@ class DualAsrModelFbank(nn.Module):
             "pruned_loss": pruned_loss,
             "ctc_loss": ctc_loss,
             "cr_loss": cr_loss,
-            "vad_loss": vad_loss,
-            "vap_loss": vap_loss,
             "floor_loss": floor_loss,
             "asr_count": asr_count // 2 if use_cr_ctc else asr_count,
             "encoder_frames": encoder_frames,

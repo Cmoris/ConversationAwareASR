@@ -1,11 +1,10 @@
 """Corpus metrics for paired offline and incremental ASR decoding."""
 
 import re
-from functools import lru_cache
 
 import torch
 
-from dataprocessing.annotate_vad_vap import IGNORE, VAP_EDGES, VAP_WEIGHTS
+from dataprocessing.annotate_vad_vap import IGNORE
 from dataprocessing.preparedata import LANE_TAGS, TURN_CLASSES
 
 
@@ -66,16 +65,6 @@ def percent(n, d):
     return 100.0 * n / d if d else None
 
 
-def binary_metrics(matrix):
-    """Rows are references, columns predictions. Class one is positive."""
-    (tn, fp), (fn, tp) = matrix.tolist()
-    return dict(positive=tp + fn, negative=tn + fp, TP=tp, FP=fp, FN=fn, TN=tn,
-                accuracy_percent=percent(tp + tn, tp + tn + fp + fn),
-                precision_percent=percent(tp, tp + fp), recall_percent=percent(tp, tp + fn),
-                f1_percent=percent(2 * tp, 2 * tp + fp + fn),
-                miss_percent=percent(fn, tp + fn), false_alarm_percent=percent(fp, tn + fp))
-
-
 def class_metrics(matrix, names):
     """Last column/row may represent deletions/insertions in Turn alignment."""
     scores = {}
@@ -103,9 +92,6 @@ class DualMetrics:
         self.reference_chars = self.ins = self.deletions = self.substitutions = 0
         self.tags = (*TURN_CLASSES, "gap")
         self.turn = torch.zeros(len(self.tags), len(self.tags), dtype=torch.long)
-        self.vad = torch.zeros(2, 2, 2, dtype=torch.long)
-        self.vap = torch.zeros(2, 4, 2, 2, dtype=torch.long)
-        self.vap_correct = self.vap_frames = 0
         self.floor = torch.zeros(2, 2, dtype=torch.long)
 
     def score_transcript(self, batch, index, result, streaming):
@@ -135,7 +121,7 @@ class DualMetrics:
 
     @staticmethod
     def has_frame_labels(batch):
-        return any(key in batch for key in ("vad_labels", "vap_labels", "floor_labels"))
+        return "floor_labels" in batch
 
     def score_frames(self, batch, index, out, row=0):
         """Score the valid prefix once, including the last short chunk."""
@@ -157,14 +143,6 @@ class DualMetrics:
         turn.update(labels=list(self.tags), confusion=self.turn.tolist(),
                     insertions=ins, deletions=dels, substitutions=subs,
                     micro_f1_percent=percent(2 * hits, 2 * ref + ins - dels))
-        vad = binary_metrics(self.vad.sum(0))
-        vad["by_lane"] = {lane: binary_metrics(m) for lane, m in zip("AB", self.vad)}
-        vap = binary_metrics(self.vap.sum((0, 1)))
-        bins = [f"{lo * 10}-{hi * 10}ms" for lo, hi in zip(VAP_EDGES, VAP_EDGES[1:])]
-        vap.update(frames=self.vap_frames, joint_correct=self.vap_correct,
-                   joint_accuracy_percent=percent(self.vap_correct, self.vap_frames),
-                   by_lane={lane: {name: binary_metrics(m) for name, m in zip(bins, stack)}
-                            for lane, stack in zip("AB", self.vap)})
         floor = class_metrics(self.floor, ("self", "other"))
         floor.update(events=int(self.floor.sum()), accuracy_percent=percent(
             int(self.floor.diag().sum()), int(self.floor.sum())))
@@ -175,13 +153,7 @@ class DualMetrics:
                     I=self.ins, D=self.deletions, S=self.substitutions,
                     reference_tags=ref, tag_errors=ins + dels + subs,
                     tag_error_percent=percent(ins + dels + subs, ref),
-                    turn=turn, vad=vad, vap=vap, floor=floor)
-
-
-@lru_cache(maxsize=4)
-def vap_bits(device):
-    weights = torch.as_tensor(VAP_WEIGHTS, device=device)
-    return ((torch.arange(256, device=device)[:, None] & weights) != 0).float()
+                    turn=turn, floor=floor)
 
 
 class FrameScores:
@@ -191,11 +163,7 @@ class FrameScores:
         self.parts = []
 
     def add(self, out, row=0, frames=None):
-        vad = out["vad_logits"][row, :, :frames].T >= 0
-        vap = out["vap_logits"][row, :frames].float()
-        floor = out["floor_logits"][row, :, :frames].argmax(-1).T
-        active = (vap.softmax(-1) @ vap_bits(vap.device)) >= 0.5
-        self.parts.append(torch.cat((vad, floor, vap.argmax(-1, keepdim=True), active), dim=1).byte())
+        self.parts.append(out["floor_logits"][row, :, :frames].argmax(-1).T.byte())
 
     def finish(self, metrics, batch, index):
         if not self.parts:
@@ -203,20 +171,6 @@ class FrameScores:
         pred = torch.cat(self.parts).cpu()
         self.parts.clear()
         n = len(pred)
-        if "vad_labels" in batch:
-            ref = batch["vad_labels"][index, :, :n].cpu()
-            for c in range(2):
-                metrics.vad[c] += binary_counts(ref[c], pred[:ref.size(1), c])
         if "floor_labels" in batch:
             ref = batch["floor_labels"][index, :, :n].cpu().T
-            metrics.floor += binary_counts(ref, pred[:len(ref), 2:4])
-        if "vap_labels" in batch:
-            ref = batch["vap_labels"][index, :n].cpu()
-            valid = ref != IGNORE
-            codes = ref[valid]
-            valid_pred = pred[:len(ref)][valid]
-            metrics.vap_frames += len(codes)
-            metrics.vap_correct += int((valid_pred[:, 4] == codes).sum())
-            targets = (codes[:, None] & torch.as_tensor(VAP_WEIGHTS)) != 0
-            for bit in range(8):
-                metrics.vap[bit // 4, bit % 4] += binary_counts(targets[:, bit], valid_pred[:, 5+bit])
+            metrics.floor += binary_counts(ref, pred[:len(ref)])

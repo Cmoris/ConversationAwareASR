@@ -1,6 +1,6 @@
 # ConversationAwareASR · 双通道语音识别与话轮分类
 
-双通道 v3 使用共享的 Zipformer 或 Zapformer 编码器，两轨各自保留声学表示和 RNN-T 解码前缀。交互分支负责事件门控、四类 Turn、双轨 VAD、联合 VAP 和事件级 Floor。训练继续使用现有双轨清单、Fbank 和词表。
+双通道 v3 使用共享的 Zipformer 或 Zapformer 编码器，两轨各自保留声学表示和 RNN-T 解码前缀。交互分支负责事件门控、四类 Turn 和事件级 Floor。训练继续使用现有双轨清单、Fbank 和词表。
 
 本文覆盖 [数据构建](#数据构建)、[模型架构](#模型架构)、[训练流程](#训练流程) 和 [解码与评估](#解码与评估)。已有整段 Fbank、VAD 清单和词表时，可直接从训练开始。
 
@@ -14,7 +14,7 @@ Set-Location D:\Program_moris\ASR\ConversationAwareASR
 python -c "import torch, k2, lhotse, sentencepiece; print(torch.__version__, torch.cuda.is_available(), torch.cuda.device_count())"
 ```
 
-已有数据时，用下面的命令启动单进程基线实验。这里选用预计算 Fbank、Zipformer、原生相对位置编码，联合训练带标记的 RNN-T、VAD 和 VAP。首次运行请使用新的实验目录。数据或词表重建后，旧检查点不再兼容。
+已有数据时，用下面的命令启动单进程基线实验。这里选用预计算 Fbank、Zipformer、原生相对位置编码，联合训练带标记的 RNN-T 和 Floor。首次运行请使用新的实验目录。数据或词表重建后，旧检查点不再兼容。
 
 ```powershell
 python dual_channel_asr_train.py `
@@ -40,7 +40,7 @@ flowchart LR
     C --> D["每条录音逐通道提取整段 80 维 Fbank"]
     D --> E["筛选双人录音，加载时滑窗切分"]
     D --> F["训练集逐段文本 + 话轮标记 → BPE"]
-    E --> G["两轨拼接转写、VAD、VAP"]
+    E --> G["两轨拼接转写、Floor"]
     F --> H["联合训练"]
     G --> H
 ```
@@ -63,7 +63,7 @@ python -m dataprocessing.preparedata `
 - **数据划分**。从文件名中取第一个 `_seg数字` 之前的部分作为 SmoothConv 会话 ID。同一会话的不同片段始终进入同一个 split。划分按会话数计算。会话数足够时，为每个比例为正的 split 至少分配一个会话，三个会话按默认比例各分到一个 split。
 - **切分**。读取 `instances`，跳过 `sensitiveRedacted=true` 的区间。根据 `start`、`end` 和 `channelIndex` 建立监督，边界对齐到采样点。Recording 记录原始音频和延迟重采样操作。Cut 保留这段时间内的所有通道，监督只属于标注通道。
 - **文本**。`raw` 保留原始标记。判断 `asr_valid` 时会先移除尖括号标签并清理首尾空白。只含 `<pause>` 的段没有有效文本，但有 Turn 时仍以标记进入转写。`plain` 会直接去掉标记，无法再从这些文本学习带停顿的转写。
-- **双轨活动标注**。SmoothConv 和 DuplexConv 的物理双轨录音生成 `vad_{train,dev,test}.jsonl.gz`，按 `recording_id` 保存 `vad_100hz`，形状 `[T,2]`，未知区间为 `-100`。训练加载窗口时，按当前前端的观察窗口从录音级 VAD 生成 25 Hz 的 VAD 和 VAP 标签。VAP 可使用同一录音中窗口之后的活动。
+- **双轨活动标注**。SmoothConv 和 DuplexConv 的物理双轨录音生成 `vad_{train,dev,test}.jsonl.gz`，按 `recording_id` 保存 `vad_100hz`，形状 `[T,2]`，未知区间为 `-100`。模型不预测 VAD 或 VAP。窗口加载器只用这份清单定位未标注的语音，据此屏蔽 ASR 目标并选择窗口边界，单段加载器（`--sample-unit segment`）不读取它。
 
 没有任何可用片段的录音会记录警告并跳过。默认用人工片段生成粗粒度 VAD，未覆盖和脱敏区间记为 `-100`。确认语音标注完整时可加 `--assume-annotated-gaps-silent`。安装 `silero-vad` 后可用 `--refine-vad-with-silero` 逐轨细化，两种选项互斥。也可以用 [annotate_vad_vap.py](dataprocessing/annotate_vad_vap.py) 单独查看一对 WAV/JSON 的标注。
 
@@ -128,9 +128,9 @@ dataprocessing/
 | 监督 | 训练时读取 | 失效时的处理 |
 |---|---|---|
 | ASR | 两轨各自的 `lane_text`，`asr_valid[B,2]` | 若有段跨越窗口边界，或窗口内存在本轨段无法解释的 `-100` 区间（如脱敏语音），该轨在此窗口的 ASR 损失被屏蔽 |
-| VAD / VAP | `vad_labels[B,2,U]` / `vap_labels[B,U]` | 补齐帧、不可靠区间和不足 2 秒的 VAP 未来窗口使用 `-100` |
+| Floor | `floor_labels[B,2,U]` | 非事件帧、未知持有者、冲突和补齐帧使用 `-100` |
 
-DataModule 始终按 `[通道 0, 通道 1]` 排列输入，`lane_text` 按 `b0c0, b0c1, b1c0, …` 排列。VAD 保持两轨的物理顺序，VAP 的高四位对应通道 0。
+DataModule 始终按 `[通道 0, 通道 1]` 排列输入，`lane_text` 按 `b0c0, b0c1, b1c0, …` 排列。`floor_labels` 保持两轨的物理顺序，0 表示本轨，1 表示对方。
 
 Turn 类别在 [preparedata.py](dataprocessing/preparedata.py) 的 `TURN_CLASSES` 中写死为 `backchannel`、`complete`、`incomplete`、`wait`，`LANE_TAGS` 由此生成，SmoothConv 与 DuplexConv 共用。遇到未知类别时构建直接报错。
 
@@ -198,14 +198,29 @@ flowchart TD
     WAV["波形 · B × 2 × S"] --> CNN["共享七层 Conv1d + LayerNorm"] --> PROJ["每通道线性投影"]
     CONV --> ENC["共享 Zipformer2 或 Zapformer"]
     PROJ --> ENC
-    ENC --> H["两轨表示 · B × 2 × U × D（25 Hz）"]
+    ENC --> H["声学表示 H · B × 2 × U × D（25 Hz）"]
     H --> LOC["CrossChannelInteraction：因果自注意力 + 对方轨交叉注意力，左上下文 200 帧"]
-    LOC --> LONG["LongContextBranch：5 帧池化为 5 Hz 块，读取两轨最近 150 个完整块"]
-    LONG --> Z["融合表示 Z · B × 2 × U × D"]
-    Z --> ASR["逐轨 RNN-T 和/或 CTC（输出含话轮标记）"]
-    Z --> VAD["逐轨 VAD · B × 2 × U"]
-    Z --> VAP["两轨拼接 → VAP · B × U × 256"]
+    LOC --> Z["LayerNorm → 交互表示 Z · B × 2 × U × D"]
+    H --> TEXT["RNN-T Joiner 或 CTC 头：文字与 blank 分布"]
+    PRED["预测网络：本轨已输出的 Token"] --> TEXT
+    H --> EVT["事件表示：Linear(本轨 H ⊕ 本轨 Z)"]
+    Z --> EVT
+    PRED -->|"仅 RNN-T"| EVT
+    EVT --> GATE["事件门控 g · 1 维"]
+    EVT --> TURN["Turn 头 · 4 类"]
+    TEXT -->|"× (1 − g)"| OUT["逐轨 Token 分布：文字、blank、四类 Turn"]
+    GATE --> OUT
+    TURN -->|"× g"| OUT
+    Z --> FLOOR["Floor 头：Linear(本轨 Z ⊕ 对方 Z) · B × 2 × U × 2"]
 ```
+
+两轨共享全部权重。各输出的输入和监督方式如下。
+
+| 输出 | 读取的表示 | 监督 |
+|---|---|---|
+| 文字、blank | 本轨 H，RNN-T 另读预测网络 | RNN-T 和/或 CTC |
+| 事件门控 g、四类 Turn | 本轨 H 和 Z，RNN-T 另读预测网络投影 | 没有单独损失。Turn 标记在转写序列中，随 pruned RNN-T 和 CTC 训练 |
+| Floor（自己 / 对方） | 本轨 Z 和对方 Z | 有标注事件帧上的交叉熵 |
 
 ### 前端与 Encoder
 
@@ -230,7 +245,7 @@ WAV 模式仍读取窗口清单中的录音路径、窗口边界和标签，直�
 | 输出宽度 D（各 stack 宽度最大值） | 512 | 768 | 768 |
 | 前端 + Encoder 参数量，约 | 6,460 万 | 1.48 亿 | 2.19 亿 |
 
-[Zipformer2](model/encoders/zipformer/zipformer.py) 的 M 配置是代码中的默认值，L 配置见上表。[Zipformer 训练脚本](scripts/dual_channel_asr_train_zipformer.sh) 使用 M 的层数和宽度，严格流式下采样因子为 `1,2,2,2,2,2`。各列表长度须与 `--downsampling-factor` 的 stack 数一致。表中参数量不含跨轨交互和任务头。Zapformer 的输出宽度为 `2 × base_dim × embed_multiple`，默认 `2 × 64 × 6`。
+[Zipformer2](model/encoders/zipformer/zipformer.py) 的 M 配置是代码中的默认值，L 配置见上表。[Zipformer 训练脚本](scripts/dual_channel_asr_train_zipformer.sh) 使用 M 的层数和宽度，严格流式下采样因子为 `1,2,2,2,2,2`。各列表长度须与 `--downsampling-factor` 的 stack 数一致。表中参数量不含跨轨交互和任务头。Zapformer 的输出宽度为 `2 × base_dim × embed_multiple`，默认 `2 × 64 × 6`。[Zapformer 训练脚本](scripts/dual_channel_asr_train.sh) 使用较小的配置：层数 `3,3,3,3`、下采样因子 `1,2,2,2`、`--base-dim 32`。
 
 ### 位置编码与对话融合
 
@@ -244,16 +259,15 @@ WAV 模式仍读取窗口清单中的录音路径、窗口边界和标签，直�
 
 新方案的 `--position-base` 默认为 10000。RoPE 的 `--partial-rotary-factor` 默认为 1，设为 0.5 时旋转每个 Q/K 头的前一半维度，向下取偶数。
 
-[双轨模型](model/dual_model.py) 对两轨使用同一个 Encoder，再用跨轨交互更新各轨表示。两个分支都是因果的，权重由两轨共享，交换物理通道即交换输出。
+[双轨模型](model/dual_model.py) 对两轨使用同一个 Encoder，再用跨轨交互更新各轨表示。交互是因果的，权重由两轨共享，交换物理通道即交换输出。
 
-| 分支 | 作用 | 控制参数 |
+| 模块 | 作用 | 控制参数 |
 |---|---|---|
 | `CrossChannelInteraction` | 25 Hz 下每帧读取两轨 `[t − L, t]` 的历史 | `--use-local-context`、`--interaction-layers 4`、`--interaction-heads 4`、`--interaction-left-context 200`（8 秒） |
-| `LongContextBranch` | 每 5 帧平均为一个块，每帧只读已完整的块 | `--use-long-context`、`--long-context-pool 5`（0 关闭）、`--long-context-blocks 150`（30 秒） |
 
 文字和 blank 使用本轨 H 与原始 Transducer 前缀计算。事件分支读取 H、交互表示 Z 和当前预测网络投影，让 RNN-T 在同一时刻发射 Turn 后可以转向 blank。普通 Token 的条件分布乘以 1−g，四类 Turn 的条件分布乘以 g。门控偏置按词表大小初始化。默认训练脚本保留原始 Transducer。若需按 v3 文档使用纯 CTC，可追加 `--use-transducer false --use-ctc true`。原始 simple RNN-T 仍用于剪枝与辅助训练，门控用于 pruned RNN-T、可选 CTC 和推理。CTC 分支不读取前缀。
 
-数据清单中的 `<seg>` 表示缺少 Turn。v3 保留这类片段的文字，从训练和评测目标去掉占位符，并禁止解码输出它。VAD 按轨独立预测，VAP 按 A、B 固定顺序输出 256 类。Floor 以事件轨为第一输入预测自己和对方，再映射回 A、B。
+数据清单中的 `<seg>` 表示缺少 Turn。v3 保留这类片段的文字，从训练和评测目标去掉占位符，并禁止解码输出它。Floor 以事件轨为第一输入预测自己和对方，再映射回 A、B。
 
 ## 训练流程
 
@@ -275,18 +289,18 @@ WAV 模式仍读取窗口清单中的录音路径、窗口边界和标签，直�
 ### 一次训练迭代
 
 1. 启动时把每条双人录音切成窗口，按时长动态分桶采样，两通道使用同一窗口 ID 对齐。
-2. 将 2B 条带标记的转写编码为 BPE ID，构造 k2 RaggedTensor。训练使用活动标签时，SpecAugment 保留时间和频率遮盖，关闭会移动标签位置的时间扭曲。
-3. ASR 只在 `asr_valid` 为真的轨上计算，空转写也是合法目标（模型需学会在该窗口不输出）。开启 CTC 时还要求编码帧数足够。VAD 和 VAP 在两轨的有效帧上监督。
+2. 将 2B 条带标记的转写编码为 BPE ID，构造 k2 RaggedTensor。训练使用 Floor 标签时，SpecAugment 保留时间和频率遮盖，关闭会移动标签位置的时间扭曲。
+3. ASR 只在 `asr_valid` 为真的轨上计算，空转写也是合法目标（模型需学会在该窗口不输出）。开启 CTC 时还要求编码帧数足够。Floor 只在有标注的事件帧上监督。
 4. 按权重合并损失，反向传播，使用 ScaledAdam 更新参数，Eden 调整学习率。支持 CUDA 混合精度。验证时关闭数据增强。
 
 总损失按以下形式组合，未开启的项省略。
 
 ```text
 L = w_simple × L_simple_RNNT + w_pruned × L_pruned_RNNT + w_ctc × L_CTC + w_cr × L_CR
-  + B × (w_floor × L_Floor + w_vad × L_VAD + w_vap × L_VAP)
+  + B × w_floor × L_Floor
 ```
 
-`B` 是窗口数。Floor、VAD 和 VAP 的平均损失乘以 `B`，默认权重依次为 0.2、0.2 和 0.3。训练按标注结束点映射到首个可用编码帧监督 Floor。未知持有者、冲突和同轨同帧碰撞忽略。
+`B` 是窗口数。Floor 的平均损失乘以 `B`，默认权重为 0.2。训练按标注结束点映射到首个可用编码帧监督 Floor。未知持有者、冲突和同轨同帧碰撞忽略。
 
 | 任务 | 控制参数 | 默认行为 |
 |---|---|---|
@@ -335,7 +349,7 @@ RNN-T 支持 `greedy_search` 和 `modified_beam_search`，训练过 CTC 头时�
 
 离线解码按窗口进行。流式解码默认连续回放每条完整录音，`--no-continuous` 可改用窗口。Fbank 路径默认读取检查点中的配置，可通过 `--smoothconv-fbank-dir` 覆盖，VAD 清单目录可用 `--activity-manifest-dir` 指定。
 
-两份 v3 训练脚本均使用严格因果的 Fbank 前端、RNN-T、`--chunk-size 2` 和 `--left-context-frames 256`。流式解码使用 `--stream-mode auto`，默认用 greedy search。每次声学更新消耗两个 50 Hz 帧，整个声学块在同一个 40 ms 决策点结束。单文件模式以 80 ms 读取 16 kHz 双轨 WAV，首个模型决策的声学观察点为 117.5 ms。前端、声学编码器、两级跨轨交互和 RNN-T 解码器按会话保留状态。CTC 仍可显式启用。严格流式检查点可用 greedy search 或已训练的 CTC 头。Beam 预览仅适用于非严格流式检查点。
+两份 v3 训练脚本均使用严格因果的 Fbank 前端、RNN-T、`--chunk-size 2` 和 `--left-context-frames 256`。流式解码使用 `--stream-mode auto`，默认用 greedy search。每次声学更新消耗两个 50 Hz 帧，整个声学块在同一个 40 ms 决策点结束。单文件模式以 80 ms 读取 16 kHz 双轨 WAV，首个模型决策的声学观察点为 117.5 ms。前端、声学编码器、跨轨交互和 RNN-T 解码器按会话保留状态。CTC 仍可显式启用。严格流式检查点可用 greedy search 或已训练的 CTC 头。Beam 预览仅适用于非严格流式检查点。
 
 新 Zipformer 的 ConvNeXt 按时间仅做左填充，训练与流式缓存使用相同的 6 帧历史。新实验写入 `zipformer_smooth/exp_v3_strict`，从第 1 轮开始。旧 Zipformer 检查点仍按原有对称前端和缓存块大小解码。两份解码脚本逐行列出参数，默认读取各自的 `best-valid-loss.pt`，在 test 集按完整会话解码。需要中间结果时加 `--no-final-only`。
 
@@ -364,11 +378,9 @@ bash scripts/dual_streaming_decode_zapformer.sh --epoch 30 --limit 10 --final-on
 | 字段 | 计分方式 |
 |---|---|
 | `turn` | 每轨按 Turn 序列做最小编辑距离对齐，统计四类的 Precision、Recall、F1 和整体 Micro/Macro F1。混淆矩阵的行是真值、列是预测，顺序见 `labels`。`gap` 行对应插入，列对应删除。该指标只衡量标签顺序和类别，不衡量时间偏差 |
-| `vad` | 每轨有效帧按概率 ≥ 0.5 判断活动，汇总 TP、FP、FN、TN、准确率、Precision、Recall、F1、漏检率及误报率。`by_lane` 按 A/B 拆分 |
-| `vap` | `joint_accuracy_percent` 对比 256 类联合分布的最大概率类别与参考编码。其余二分类指标将联合概率边缘化，对每个活动位以 0.5 为阈值。`by_lane` 按 A/B 和未来 0–200、200–600、600–1200、1200–2000 ms 分解 |
 | `floor` | 在有标注的事件帧上评估 Floor 头的自己/对方分类，`events` 为有效监督位置数。提交规则产生的 `floor_holder` 独立于该分类指标 |
 
-流式评测在模型前向时收集所有新增帧，跳过填充和未知标签。历史重算模式只计最终前缀。`--final-only` 只控制输出行数。已有 `predictions.jsonl` 只保留活动快照，补算完整帧指标需要重新解码。
+流式评测在模型前向时收集所有新增帧，跳过填充和未知标签。历史重算模式只计最终前缀。`--final-only` 只控制输出行数。`predictions.jsonl` 不保存逐帧结果，补算帧指标需要重新解码。
 
 **中文评估注意事项**。CER 按字符逐一计分，并忽略普通空格和全角空格；`<pause>` 不算话轮标记，会按字符计入 CER；标点与其他字符保留。若需要统一标点、数字或特殊标签，请在计算前对参考文本和预测文本进行相同的规范化。
 
@@ -389,5 +401,5 @@ python -m unittest dataprocessing.test_preparedata test_dual_decode test_dual_st
 | 某轨被屏蔽的窗口过多 | 检查 `--window-snap` 是否太小，或该轨是否有大量脱敏、未标注区间 |
 | WAV 模式仍要求 Fbank 目录 | 该目录提供通道清单。继续检查清单中的原始 WAV 路径和采样率 |
 | 显存不足 | 先降低 `--max-duration`，再检查最长句、Encoder 规模和输入模式。切换到 Zapformer 时重新测量 |
-| 恢复权重时报维度不匹配 | 核对词表、Encoder、前端和位置编码，确认实验目录正确。旧版带 Turn/Boundary 头的检查点不兼容 |
+| 恢复权重时报维度不匹配 | 核对词表、Encoder、前端和位置编码，确认实验目录正确。旧版带 Turn/Boundary 头、VAD/VAP 头或 LongContextBranch 的检查点不兼容 |
 | 缓存解码无法启动 | 仅因果 Fbank 模型支持 `cached`。其他配置使用 `auto` 或 `prefix` |

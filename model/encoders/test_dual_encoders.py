@@ -119,7 +119,7 @@ class TestDualEncoders(unittest.TestCase):
                     out = model.encode_for_inference(batch["inputs"], batch["input_lens"])
                     # Swapping physical channels swaps every per-lane output.
                     swapped = model.encode_for_inference(batch["inputs"].flip(1), batch["input_lens"])
-                    for key in ("encoder_out", "floor_logits", "vad_logits"):
+                    for key in ("encoder_out", "floor_logits"):
                         torch.testing.assert_close(swapped[key], out[key].flip(1), atol=1e-4, rtol=1e-4)
                     if raw:
                         short = model.encode_for_inference(batch["inputs"][1:, :, :70], torch.tensor([70]))
@@ -135,30 +135,7 @@ class TestDualEncoders(unittest.TestCase):
                 self.assertEqual(out["encoder_out"].shape, (2, 2, 15, width))
                 self.assertEqual(out["lengths"].tolist(), [15, 1])
                 self.assertEqual(out["floor_logits"].shape, (2, 2, 15, 2))
-                self.assertEqual(out["vap_logits"].shape, (2, 15, 256))
                 self.assertTrue(out["floor_logits"].isfinite().all())
-
-    @torch.no_grad()
-    def test_long_context_blocks(self):
-        from model.dual_model import LongContextBranch
-
-        torch.manual_seed(5)
-        branch = LongContextBranch(16, num_heads=4, pool=5, history_blocks=2).eval()
-        x = torch.randn(1, 2, 31, 16)
-        full = branch(x)
-        # Frames before the first complete block are untouched.
-        torch.testing.assert_close(full[:, :, :4], x[:, :, :4])
-        self.assertFalse(torch.allclose(full[:, :, 4], x[:, :, 4]))
-        # Any prefix gives identical outputs: a block is only visible from
-        # its last frame on, never backfilled to earlier frames.
-        for n in range(1, 31):
-            torch.testing.assert_close(branch(x[:, :, :n]), full[:, :, :n], atol=1e-6, rtol=1e-6)
-        # Frame 29 sees blocks 4 and 5 only (history of 2 blocks).
-        y = x.clone()
-        y[:, :, :20] = torch.randn(1, 2, 20, 16)
-        torch.testing.assert_close(branch(y)[:, :, 29], full[:, :, 29], atol=1e-6, rtol=1e-6)
-        # Channel swap swaps the outputs.
-        torch.testing.assert_close(branch(x.flip(1)), full.flip(1), atol=1e-6, rtol=1e-6)
 
     @staticmethod
     def encode(texts, out_type):

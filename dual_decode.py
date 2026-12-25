@@ -1,7 +1,7 @@
 """Decode the tagged transcript of each channel from SmoothConv windows, segments or a stereo WAV.
 
 A decoded Turn token closes the current segment in its own lane.
-Score text, Turn sequences, VAD, VAP and event-level Floor labels.
+Score text, Turn sequences and event-level Floor labels.
 
 Example: python dual_decode.py --exp-dir zipformer/exp --epoch 30 --split test
 Use only trusted local training checkpoints (they contain pickled training metadata).
@@ -44,7 +44,8 @@ def get_parser():
     parser.add_argument("--lang-type", choices=["bpe", "char"])
     parser.add_argument("--smoothconv-fbank-dir", type=Path)
     parser.add_argument("--activity-manifest-dir", type=Path,
-                        help="Directory with vad_<split>.jsonl.gz (default: Fbank parent)")
+                        help="Directory with vad_<split>.jsonl.gz, which locates unannotated "
+                             "speech for window samples (default: Fbank parent)")
     parser.add_argument("--sample-unit", choices=("window", "segment"),
                         help="Dataset sample unit (default: checkpoint value, or window for old checkpoints)")
     parser.add_argument("--window-duration", type=float,
@@ -177,15 +178,9 @@ def batches(args, params):
         params.get("smoothconv_fbank_dir") or "dataprocessing/smoothconv_cuts/fbank")
     if not root.is_dir():
         raise FileNotFoundError(f"Fbank directory {root} does not exist; set --smoothconv-fbank-dir to its local path")
-    saved_vad_dir = None if args.smoothconv_fbank_dir else params.get("activity_manifest_dir")
-    vad_dir = args.activity_manifest_dir or configured_path(saved_vad_dir or root.parent)
-    vad_path = vad_dir / f"vad_{args.split}.jsonl.gz"
-    if not vad_path.is_file():
-        raise FileNotFoundError(f"VAD manifest {vad_path} does not exist; set --activity-manifest-dir")
     options = argparse.Namespace(**vars(args))
     options.sample_unit = args.sample_unit or params.get("sample_unit", "window")
     options.smoothconv_fbank_dir = root
-    options.activity_manifest_dir = vad_dir
     options.use_raw_wav = params.use_raw_wav
     options.sample_rate = params.sample_rate
     options.return_cuts = False
@@ -195,6 +190,12 @@ def batches(args, params):
         data_module = SegmentDataModule
     elif options.sample_unit == "window":
         data_module = WindowDataModule
+        saved_vad_dir = None if args.smoothconv_fbank_dir else params.get("activity_manifest_dir")
+        vad_dir = args.activity_manifest_dir or configured_path(saved_vad_dir or root.parent)
+        vad_path = vad_dir / f"vad_{args.split}.jsonl.gz"
+        if not vad_path.is_file():
+            raise FileNotFoundError(f"VAD manifest {vad_path} does not exist; set --activity-manifest-dir")
+        options.activity_manifest_dir = vad_dir
         # Streaming defaults to a full recording, offline to bounded windows.
         if getattr(args, "continuous", False) is None:
             options.continuous = True
@@ -284,11 +285,10 @@ def run(args, decoder=decode_batch, mode="offline"):
     if metrics["decoded_lanes"] and not metrics["nonempty_text_lanes"]:
         logging.warning("All %d final lanes have empty plain_text for checkpoint %s (%s).",
                         metrics["decoded_lanes"], args.checkpoint_path, args.decoding_method)
-    logging.info("%s: CER=%s Turn error=%s Turn macro F1=%s VAD F1=%s "
-                 "VAP bit F1=%s VAP joint accuracy=%s Floor accuracy=%s (percent)",
+    logging.info("%s: CER=%s Turn error=%s Turn macro F1=%s "
+                 "Floor accuracy=%s (percent)",
                  out, metrics["cer_percent"], metrics["tag_error_percent"],
-                 metrics["turn"]["macro_f1_percent"], metrics["vad"]["f1_percent"],
-                 metrics["vap"]["f1_percent"], metrics["vap"]["joint_accuracy_percent"],
+                 metrics["turn"]["macro_f1_percent"],
                  metrics["floor"]["accuracy_percent"])
     return metrics
 

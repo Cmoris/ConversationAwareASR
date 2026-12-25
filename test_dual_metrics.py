@@ -1,4 +1,4 @@
-"""Check event alignment, ignored frames and VAP joint vs marginal decisions."""
+"""Check event alignment and ignored frames."""
 import unittest
 
 import torch
@@ -23,23 +23,14 @@ class TestDualMetrics(unittest.TestCase):
         self.assertEqual(summary["turn"]["per_class"]["complete"]["f1_percent"], 100)
         self.assertEqual(summary["turn"]["per_class"]["wait"]["f1_percent"], 0)
 
-    def test_activity(self):
-        batch = dict(vad_labels=torch.tensor([[[1, 0, IGNORE], [0, 1, 1]]]),
-                     floor_labels=torch.tensor([[[0, IGNORE, IGNORE], [IGNORE, 1, IGNORE]]]),
-                     vap_labels=torch.tensor([[128, IGNORE, 0]]))
-        # Code 0 wins the joint argmax, but codes 128 and 129 imply P(A0)=0.6.
-        vap = torch.zeros(1, 3, 256)
-        vap[0, 0, [0, 128, 129]] = torch.tensor([.4, .3, .3])
-        out = dict(lengths=torch.tensor([2]), vap_logits=vap.log(),
-                   vad_logits=torch.tensor([[[1., 1., 1.], [-1., -1., -1.]]]),
+    def test_floor(self):
+        # The last label lies past the valid length and must not be scored.
+        batch = dict(floor_labels=torch.tensor([[[0, IGNORE, 1], [IGNORE, 1, IGNORE]]]))
+        out = dict(lengths=torch.tensor([2]),
                    floor_logits=torch.tensor([[[[2., 0.]]*3, [[0., 2.]]*3]]))
         metrics = DualMetrics()
         metrics.score_frames(batch, 0, out)
         result = metrics.summary()
-        self.assertEqual(result["vad"]["f1_percent"], 50)
         self.assertEqual(result["floor"]["accuracy_percent"], 100)
-        self.assertEqual(result["vap"]["frames"], 1)
-        self.assertEqual(result["vap"]["joint_accuracy_percent"], 0)
-        self.assertEqual(result["vap"]["f1_percent"], 100)
-        self.assertEqual(result["vap"]["by_lane"]["A"]["0-200ms"]["TP"], 1)
+        self.assertEqual(result["floor"]["events"], 2)
         self.assertIsNone(DualMetrics().summary()["floor"]["accuracy_percent"])

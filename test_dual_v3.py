@@ -20,7 +20,7 @@ class TestV3(unittest.TestCase):
         _, p = small_model("zapformer", strict=True)
         cls.sp = Tokenizer.load(p.lang, p.lang_type)
         p.update(batch_idx_train=1500, warm_step=2000, subsampling_factor=4,
-                 interaction_left_context=5, long_context_blocks=2)
+                 interaction_left_context=5)
         cls.params = p
 
     def test_validation_uses_fixed_weights_and_encoder_lengths(self):
@@ -41,7 +41,7 @@ class TestV3(unittest.TestCase):
         model = train.get_model(self.params)
         batch = dict(inputs=torch.randn(1, 2, 67, 80), input_lens=torch.tensor([67]),
                      asr_valid=torch.tensor([[False, False]]), lane_text=["", ""],
-                     vad_labels=torch.ones(1, 2, 15))
+                     floor_labels=torch.zeros(1, 2, 15, dtype=torch.long))
         loss, info = train.compute_loss(self.params, model, self.sp, batch, is_training=True)
         self.assertEqual(info["asr_count"], 0)
         self.assertEqual(info["pruned_loss"], 0.)
@@ -81,12 +81,10 @@ class TestV3(unittest.TestCase):
         for part in x.split([3, 6, 2, 8], dim=2):
             packet, state = model.stream_dialogue(part, state)
             packets.append(packet)
-        for key in ("encoder_out", "event", "floor_logits", "vad_logits", "vap_logits"):
-            dim = 1 if key == "vap_logits" else 2
-            torch.testing.assert_close(torch.cat([p[key] for p in packets], dim), out[key],
+        for key in ("encoder_out", "event", "floor_logits"):
+            torch.testing.assert_close(torch.cat([p[key] for p in packets], 2), out[key],
                                        atol=1e-5, rtol=1e-5)
-            if dim == 2:
-                torch.testing.assert_close(swapped[key], out[key].flip(1), atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(swapped[key], out[key].flip(1), atol=1e-5, rtol=1e-5)
         changed = x.clone()
         changed[:, 1] *= -1
         other = model.forward_dialogue(changed, lengths)
@@ -144,7 +142,6 @@ class TestV3(unittest.TestCase):
         labels[:, :, 3] = torch.tensor([0, 1])
         batch = dict(inputs=torch.randn(2, 2, 67, 80), input_lens=torch.tensor([67, 51]),
                      cr_inputs=torch.randn(2, 2, 67, 80), floor_labels=labels,
-                     vad_labels=labels, vap_labels=labels[:, 0],
                      asr_valid=torch.tensor([[True, False], [True, True]]),
                      lane_text=["好<complete>", "", "啊", ""])
         loss, info = train.compute_loss(p, model, self.sp, batch, is_training=True)

@@ -1,0 +1,302 @@
+{
+  "windows": 1,
+  "decoded_lanes": 2,
+  "nonempty_text_lanes": 2,
+  "lanes_scored": 2,
+  "reference_chars": 154,
+  "character_errors": 2361,
+  "cer_percent": 1533.1168831168832,
+  "I": 2238,
+  "D": 0,
+  "S": 123,
+  "reference_tags": 4,
+  "tag_errors": 30,
+  "tag_error_percent": 750.0,
+  "turn": {
+    "per_class": {
+      "backchannel": {
+        "reference": 0,
+        "predicted": 0,
+        "correct": 0,
+        "precision_percent": null,
+        "recall_percent": null,
+        "f1_percent": null
+      },
+      "complete": {
+        "reference": 3,
+        "predicted": 33,
+        "correct": 3,
+        "precision_percent": 9.090909090909092,
+        "recall_percent": 100.0,
+        "f1_percent": 16.666666666666668
+      },
+      "incomplete": {
+        "reference": 1,
+        "predicted": 0,
+        "correct": 0,
+        "precision_percent": null,
+        "recall_percent": 0.0,
+        "f1_percent": 0.0
+      },
+      "wait": {
+        "reference": 0,
+        "predicted": 0,
+        "correct": 0,
+        "precision_percent": null,
+        "recall_percent": null,
+        "f1_percent": null
+      }
+    },
+    "macro_f1_percent": 8.333333333333334,
+    "labels": [
+      "backchannel",
+      "complete",
+      "incomplete",
+      "wait",
+      "gap"
+    ],
+    "confusion": [
+      [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        3,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        1,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        29,
+        0,
+        0,
+        0
+      ]
+    ],
+    "insertions": 29,
+    "deletions": 0,
+    "substitutions": 1,
+    "micro_f1_percent": 16.216216216216218
+  },
+  "vad": {
+    "positive": 694,
+    "negative": 998,
+    "TP": 23,
+    "FP": 75,
+    "FN": 671,
+    "TN": 923,
+    "accuracy_percent": 55.910165484633566,
+    "precision_percent": 23.46938775510204,
+    "recall_percent": 3.314121037463977,
+    "f1_percent": 5.808080808080808,
+    "miss_percent": 96.68587896253602,
+    "false_alarm_percent": 7.515030060120241,
+    "by_lane": {
+      "A": {
+        "positive": 606,
+        "negative": 291,
+        "TP": 18,
+        "FP": 35,
+        "FN": 588,
+        "TN": 256,
+        "accuracy_percent": 30.546265328874025,
+        "precision_percent": 33.9622641509434,
+        "recall_percent": 2.9702970297029703,
+        "f1_percent": 5.462822458270106,
+        "miss_percent": 97.02970297029702,
+        "false_alarm_percent": 12.027491408934708
+      },
+      "B": {
+        "positive": 88,
+        "negative": 707,
+        "TP": 5,
+        "FP": 40,
+        "FN": 83,
+        "TN": 667,
+        "accuracy_percent": 84.52830188679245,
+        "precision_percent": 11.11111111111111,
+        "recall_percent": 5.681818181818182,
+        "f1_percent": 7.518796992481203,
+        "miss_percent": 94.31818181818181,
+        "false_alarm_percent": 5.657708628005658
+      }
+    }
+  },
+  "vap": {
+    "positive": 2242,
+    "negative": 3326,
+    "TP": 1269,
+    "FP": 2416,
+    "FN": 973,
+    "TN": 910,
+    "accuracy_percent": 39.13433908045977,
+    "precision_percent": 34.436906377204885,
+    "recall_percent": 56.601248884924175,
+    "f1_percent": 42.82098869579889,
+    "miss_percent": 43.398751115075825,
+    "false_alarm_percent": 72.63980757666867,
+    "frames": 696,
+    "joint_correct": 0,
+    "joint_accuracy_percent": 0.0,
+    "by_lane": {
+      "A": {
+        "0-200ms": {
+          "positive": 450,
+          "negative": 246,
+          "TP": 450,
+          "FP": 246,
+          "FN": 0,
+          "TN": 0,
+          "accuracy_percent": 64.65517241379311,
+          "precision_percent": 64.65517241379311,
+          "recall_percent": 100.0,
+          "f1_percent": 78.53403141361257,
+          "miss_percent": 0.0,
+          "false_alarm_percent": 100.0
+        },
+        "200-600ms": {
+          "positive": 465,
+          "negative": 231,
+          "TP": 425,
+          "FP": 230,
+          "FN": 40,
+          "TN": 1,
+          "accuracy_percent": 61.206896551724135,
+          "precision_percent": 64.8854961832061,
+          "recall_percent": 91.39784946236558,
+          "f1_percent": 75.89285714285714,
+          "miss_percent": 8.602150537634408,
+          "false_alarm_percent": 99.56709956709956
+        },
+        "600-1200ms": {
+          "positive": 493,
+          "negative": 203,
+          "TP": 4,
+          "FP": 0,
+          "FN": 489,
+          "TN": 203,
+          "accuracy_percent": 29.74137931034483,
+          "precision_percent": 100.0,
+          "recall_percent": 0.8113590263691683,
+          "f1_percent": 1.6096579476861168,
+          "miss_percent": 99.18864097363083,
+          "false_alarm_percent": 0.0
+        },
+        "1200-2000ms": {
+          "positive": 482,
+          "negative": 214,
+          "TP": 77,
+          "FP": 7,
+          "FN": 405,
+          "TN": 207,
+          "accuracy_percent": 40.804597701149426,
+          "precision_percent": 91.66666666666667,
+          "recall_percent": 15.975103734439834,
+          "f1_percent": 27.208480565371026,
+          "miss_percent": 84.02489626556017,
+          "false_alarm_percent": 3.2710280373831777
+        }
+      },
+      "B": {
+        "0-200ms": {
+          "positive": 88,
+          "negative": 608,
+          "TP": 53,
+          "FP": 259,
+          "FN": 35,
+          "TN": 349,
+          "accuracy_percent": 57.758620689655174,
+          "precision_percent": 16.987179487179485,
+          "recall_percent": 60.22727272727273,
+          "f1_percent": 26.5,
+          "miss_percent": 39.77272727272727,
+          "false_alarm_percent": 42.598684210526315
+        },
+        "200-600ms": {
+          "positive": 88,
+          "negative": 608,
+          "TP": 88,
+          "FP": 581,
+          "FN": 0,
+          "TN": 27,
+          "accuracy_percent": 16.522988505747126,
+          "precision_percent": 13.153961136023916,
+          "recall_percent": 100.0,
+          "f1_percent": 23.249669749009247,
+          "miss_percent": 0.0,
+          "false_alarm_percent": 95.5592105263158
+        },
+        "600-1200ms": {
+          "positive": 88,
+          "negative": 608,
+          "TP": 84,
+          "FP": 581,
+          "FN": 4,
+          "TN": 27,
+          "accuracy_percent": 15.948275862068966,
+          "precision_percent": 12.631578947368421,
+          "recall_percent": 95.45454545454545,
+          "f1_percent": 22.310756972111555,
+          "miss_percent": 4.545454545454546,
+          "false_alarm_percent": 95.5592105263158
+        },
+        "1200-2000ms": {
+          "positive": 88,
+          "negative": 608,
+          "TP": 88,
+          "FP": 512,
+          "FN": 0,
+          "TN": 96,
+          "accuracy_percent": 26.436781609195403,
+          "precision_percent": 14.666666666666666,
+          "recall_percent": 100.0,
+          "f1_percent": 25.58139534883721,
+          "miss_percent": 0.0,
+          "false_alarm_percent": 84.21052631578948
+        }
+      }
+    }
+  },
+  "floor": {
+    "per_class": {
+      "self": {
+        "reference": 4,
+        "predicted": 4,
+        "correct": 4,
+        "precision_percent": 100.0,
+        "recall_percent": 100.0,
+        "f1_percent": 100.0
+      },
+      "other": {
+        "reference": 0,
+        "predicted": 0,
+        "correct": 0,
+        "precision_percent": null,
+        "recall_percent": null,
+        "f1_percent": null
+      }
+    },
+    "macro_f1_percent": 100.0,
+    "events": 4,
+    "accuracy_percent": 100.0
+  }
+}

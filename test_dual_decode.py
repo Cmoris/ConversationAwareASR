@@ -87,6 +87,7 @@ class TestDualDecode(unittest.TestCase):
                 ("zipformer", False, False, "modified_beam_search", False),
                 ("zapformer", False, True, "ctc", True),
                 ("zapformer", False, True, "greedy_search", True),
+                ("zipformer", False, True, "greedy_search", True),
             ]:
                 model, params = small_model(name, raw, causal, strict=strict)
                 if strict and method == "greedy_search":
@@ -135,6 +136,9 @@ class TestDualDecode(unittest.TestCase):
                          asr_valid=torch.tensor([[True, False]]))
             args = streaming.get_parser().parse_args(
                 ["--checkpoint", str(checkpoint), "--device", "cpu", "--output-dir", tmp])
+            batch.update(vad_labels=torch.ones(1, 2, 20), vap_labels=torch.zeros(1, 20, dtype=torch.long),
+                         floor_labels=torch.full((1, 2, 20), -100))
+            batch["floor_labels"][0, 0, 5] = 1
             args.batch_source = lambda *_: [batch]
             metrics = offline.run(args, streaming.decode_batch, "streaming")
             rows = [json.loads(line) for line in
@@ -146,6 +150,15 @@ class TestDualDecode(unittest.TestCase):
             self.assertEqual(metrics["lanes_scored"], 1)
             self.assertEqual(metrics["reference_chars"], 1)
             self.assertEqual(metrics["reference_tags"], 1)
+            self.assertEqual(metrics["vad"]["positive"], 36)
+            self.assertEqual(metrics["vap"]["frames"], 18)
+            self.assertEqual(metrics["floor"]["events"], 1)
+            args.final_only = True
+            final = offline.run(args, streaming.decode_batch, "streaming")
+            full = offline.run(args)
+            for key in ("vad", "vap", "floor", "turn"):
+                self.assertEqual(metrics[key], final[key])
+                self.assertEqual(metrics[key], full[key])
 
     def test_cer(self):
         self.assertEqual(offline.edit_distance(["a", "b", "c"], ["b", "z"]), 2)

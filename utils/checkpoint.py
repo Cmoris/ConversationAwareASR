@@ -107,7 +107,11 @@ def save_checkpoint(
     }
 
     if model_avg is not None:
-        checkpoint["model_avg"] = model_avg.to(torch.float32).state_dict()
+        # Keep the live running average in its original precision across saves.
+        checkpoint["model_avg"] = {
+            key: value.float() if value.is_floating_point() else value
+            for key, value in model_avg.state_dict().items()
+        }
 
     if params:
         for k, v in params.items():

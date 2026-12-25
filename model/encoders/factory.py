@@ -16,11 +16,11 @@ class EncoderParts(NamedTuple):
 def build_encoder(params) -> EncoderParts:
     resolve_encoder_defaults(params)
     if params.get("strict_streaming"):
-        if (params.encoder_type != "zapformer" or not params.causal
+        if (not params.causal
                 or params.get("use_raw_wav") or _ints(params.chunk_size) != (2,)
                 or params.get("sample_rate", 16000) != 16000
                 or any(factor not in (1, 2) for factor in _ints(params.downsampling_factor))):
-            raise ValueError("Strict streaming requires causal 16 kHz Fbank Zapformer, "
+            raise ValueError("Strict streaming requires causal 16 kHz Fbank input, "
                              "chunk size 2, and stack downsampling factors 1 or 2")
         if any(context <= 0 or context % 2 for context in _ints(params.left_context_frames)):
             raise ValueError("Strict streaming requires positive even acoustic left contexts")
@@ -52,6 +52,7 @@ def _build_zipformer(params):
         frontend = Conv2dSubsampling(
             in_channels=params.feature_dim,
             out_channels=dims[0],
+            causal=params.get("strict_streaming", False),
             dropout=ScheduledFloat((0.0, 0.3), (20000.0, 0.1)),
         )
     encoder = Zipformer2(

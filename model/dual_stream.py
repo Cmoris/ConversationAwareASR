@@ -50,7 +50,7 @@ class StreamingFbank:
 class StreamRecognition:
     """Incremental CTC collapse or one-symbol-per-frame RNN-T greedy decoding."""
 
-    def __init__(self, model, tokenizer, method, blank_id, first_ms):
+    def __init__(self, model, tokenizer, method, blank_id, first_ms, frame_sink=None):
         self.model = model
         self.method = method
         self.blank = blank_id
@@ -58,6 +58,7 @@ class StreamRecognition:
         self.context = None
         self.decoder_out = None
         self.first_ms = first_ms
+        self.frame_sink = frame_sink
         self.frames = 0
         self.dialogue_state = None
         self.events = PrefixEvents(tokenizer)
@@ -97,6 +98,8 @@ class StreamRecognition:
 
     def advance(self, encoded, available_ms):
         out, self.dialogue_state = self.model.stream_dialogue(encoded, self.dialogue_state)
+        if self.frame_sink is not None:
+            self.frame_sink(out)
         vap = out["vap_logits"][0, -1].float().softmax(-1) @ self.vap_bits
         activity_time = min(available_ms, round(self.first_ms + (self.frames + encoded.size(2) - 1) * 40))
         self.activity = dict(time_ms=activity_time, vad=out["vad_logits"][0, :, -1].sigmoid().tolist(),
@@ -120,10 +123,17 @@ class StreamRecognition:
                     activity=self.activity)
 
 
-class StrictStreamingSession:
-    """Push audio packets into one causal Zapformer session on a 40 ms output grid."""
+def acoustic_caches(model, encoder_type, device):
+    """Initialize one synchronized two-lane frontend and encoder state."""
+    if encoder_type == "zipformer":
+        return model.encoder_embed.get_init_states(2, device), model.encoder.get_init_states(2, device)
+    return model.encoder_embed.get_init_cache(2, device), model.encoder.get_init_caches(2, device)
 
-    def __init__(self, model, tokenizer, params, method=None):
+
+class StrictStreamingSession:
+    """Push audio packets into one causal encoder session on a 40 ms output grid."""
+
+    def __init__(self, model, tokenizer, params, method=None, frame_sink=None):
         if method is None:
             method = "greedy_search" if model.use_transducer else "ctc"
         if not params.get("strict_streaming") or method not in ("ctc", "greedy_search"):
@@ -132,10 +142,9 @@ class StrictStreamingSession:
         self.fbank = StreamingFbank()
         self.left = int(params.left_context_frames)
         self.device = next(model.parameters()).device
-        self.frontend_cache = model.encoder_embed.get_init_cache(2, self.device)
-        self.encoder_cache = model.encoder.get_init_caches(2, self.device)
+        self.frontend_cache, self.encoder_cache = acoustic_caches(model, params.encoder_type, self.device)
         self.recognition = StreamRecognition(
-            model, tokenizer, method, params.blank_id, 117.5)
+            model, tokenizer, method, params.blank_id, 117.5, frame_sink)
         self.offset = 0
         self.features = torch.empty(2, 0, 80, device=self.device)
         self.closed = False

@@ -306,6 +306,9 @@ def get_parser():
         help="The scale to smooth the loss with am (output of encoder network)" "part.",
     )
 
+    parser.add_argument("--warm-step", type=int, default=2000,
+                        help="Steps to ramp up pruned RNN-T and decay simple loss. Zero uses final weights.")
+
     parser.add_argument(
         "--simple-loss-scale",
         type=float,
@@ -451,7 +454,7 @@ def get_params() -> AttributeDict:
             # parameters for one Fbank lane; both channels share the encoder
             "feature_dim": 80,
             "subsampling_factor": 4,  # not passed in, this is fixed.
-            "warm_step": 2000,
+            "checkpoint_loss_version": 2,  # full epoch totals and fixed validation scales
             "env_info": get_env_info(),
             "feature_grad_mult": 0.1,
             "feature_enc_layers": [(512,10,5),(512,3,2),(512,3,2),(512,3,2),(512,3,2),(512,2,2),(512,2,2)]
@@ -579,7 +582,7 @@ def load_checkpoint_if_available(
     # Absolute and rotary encoders have identical parameter shapes. A strict
     # state dict load alone cannot detect a change in their position semantics.
     mode = params.get("positional_embedding", "relative")
-    settings = {"positional_embedding": "relative"}
+    settings = {"positional_embedding": "relative", "strict_streaming": False}
     if mode != "relative":
         settings["position_base"] = 10000.0
     if mode == "rope":
@@ -592,12 +595,16 @@ def load_checkpoint_if_available(
     keys = [
         "best_train_epoch",
         "best_valid_epoch",
-        "batch_idx_train",
         "best_train_loss",
         "best_valid_loss",
     ]
-    for k in keys:
-        params[k] = saved_params[k]
+    params.batch_idx_train = saved_params["batch_idx_train"]
+    if saved_params.get("checkpoint_loss_version") == params.checkpoint_loss_version:
+        for k in keys:
+            params[k] = saved_params[k]
+    else:
+        logging.info("Resuming updates at step %s. Restarting best-loss tracking with "
+                     "full-epoch training and fixed-weight validation.", params.batch_idx_train)
 
     return saved_params
 
@@ -689,7 +696,8 @@ def compute_loss(
     texts = [text.replace(SEGMENT_TAG, "") for text in batch["lane_text"]]
     y = k2.RaggedTensor(sp.encode(texts, out_type=int))
     batch_idx_train = params.batch_idx_train
-    warm_step = params.warm_step
+    # Validation always uses the final RNN-T weights so epochs are comparable.
+    warm_step = params.warm_step if is_training else 0
 
     # Zapformer injects auxiliary gradients during backward, outside the ASR loss.
     aux_scale = 0.0
@@ -728,18 +736,9 @@ def compute_loss(
 
         if params.use_transducer:
             s = params.simple_loss_scale
-            # take down the scale on the simple loss from 1.0 at the start
-            # to params.simple_loss scale by warm_step.
-            simple_loss_scale = (
-                s
-                if batch_idx_train >= warm_step
-                else 1.0 - (batch_idx_train / warm_step) * (1.0 - s)
-            )
-            pruned_loss_scale = (
-                1.0
-                if batch_idx_train >= warm_step
-                else 0.1 + 0.9 * (batch_idx_train / warm_step)
-            )
+            progress = min(1.0, batch_idx_train / warm_step) if warm_step > 0 else 1.0
+            simple_loss_scale = 1.0 - progress * (1.0 - s)
+            pruned_loss_scale = 0.1 + 0.9 * progress
             loss += simple_loss_scale * simple_loss + pruned_loss_scale * pruned_loss
 
         if params.use_ctc:
@@ -750,10 +749,7 @@ def compute_loss(
     assert loss.requires_grad == is_training
 
     info = MetricsTracker()
-    if params.get("use_raw_wav"):
-        info["frames"] = outputs["encoder_frames"].item()
-    else:
-        info["frames"] = (feature_lens.clamp_min(9) // params.subsampling_factor).sum().item()
+    info["frames"] = outputs["encoder_frames"].item()
 
     # Note: We use reduction=sum while computing the loss.
     info["loss"] = loss.detach().cpu().item()
@@ -768,6 +764,8 @@ def compute_loss(
     for name in ("vad_loss", "vap_loss", "floor_loss"):
         info[name] = outputs[name].detach().item() * features.size(0)
     info["asr_count"] = outputs["asr_count"]
+    if not math.isfinite(info["loss"]):
+        raise FloatingPointError(f"Non-finite loss for {batch.get('ids')}: {dict(info)}")
     return loss, info
 
 
@@ -801,7 +799,7 @@ def compute_validation_loss(
                 sample = {key: batch[key][i:i + 1] for key in ("inputs", "input_lens")}
                 module = model.module if isinstance(model, DDP) else model
                 prediction = predict_batch(module, sp, sample)["text"][0][channel]
-                logging.info("Validation preview %s lane %s reference=%r prediction=%r",
+                logging.info("Validation preview %s lane %s reference=%.180r prediction=%.180r",
                              batch["ids"][i], "AB"[channel], text.replace(SEGMENT_TAG, ""), prediction)
                 previewed = True
                 break
@@ -810,10 +808,10 @@ def compute_validation_loss(
     if world_size > 1:
         tot_loss.reduce(next(model.parameters()).device)
 
-    loss_value = tot_loss["loss"] / tot_loss["frames"]
-    if loss_value < params.best_valid_loss:
-        params.best_valid_epoch = params.cur_epoch
-        params.best_valid_loss = loss_value
+    if not tot_loss["frames"]:
+        raise RuntimeError("Validation produced no encoder frames")
+    if not tot_loss["asr_count"]:
+        raise RuntimeError("Validation has no usable ASR lanes. Check annotations and window settings.")
 
     return tot_loss
 
@@ -866,6 +864,7 @@ def train_one_epoch(
     model.train()
 
     tot_loss = MetricsTracker()
+    epoch_loss = MetricsTracker()
 
     saved_bad_model = False
 
@@ -899,7 +898,7 @@ def train_one_epoch(
                     is_training=True,
                     grad_scale=scaler.get_scale() if params.encoder_type == "zapformer" else 1.0,
                 )
-            # summary stats
+            epoch_loss = epoch_loss + loss_info
             tot_loss = (tot_loss * (1 - 1 / params.reset_interval)) + loss_info
 
             # NOTE: We use reduction==sum and loss is computed over utterances
@@ -1016,16 +1015,28 @@ def train_one_epoch(
                     tb_writer, "train/valid_", params.batch_idx_train
                 )
 
-    if not tot_loss["frames"]:
+    if params.print_diagnostics:
+        return
+    if world_size > 1:
+        epoch_loss.reduce(next(model.parameters()).device)
+    if not epoch_loss["frames"]:
         raise RuntimeError("The sampler produced no training batches")
+    if not epoch_loss["asr_count"]:
+        raise RuntimeError("The epoch has no usable ASR lanes. Check annotations and window settings.")
     if (batch_idx + 1) % params.valid_interval:
         valid_info = compute_validation_loss(params, model, sp, valid_dl, world_size)
         logging.info("Epoch %s, validation: %s", params.cur_epoch, valid_info)
         if tb_writer is not None:
             valid_info.write_summary(tb_writer, "train/valid_", params.batch_idx_train)
 
-    loss_value = tot_loss["loss"] / tot_loss["frames"]
-    params.train_loss = loss_value
+    # Epoch checkpoints contain the last update, so rank only that validation.
+    valid_loss = valid_info["loss"] / valid_info["frames"]
+    if valid_loss < params.best_valid_loss:
+        params.best_valid_epoch = params.cur_epoch
+        params.best_valid_loss = valid_loss
+    params.train_loss = epoch_loss["loss"] / epoch_loss["frames"]
+    logging.info("Epoch %s, train loss %.5g, valid loss %.5g, best valid epoch %s",
+                 params.cur_epoch, params.train_loss, valid_loss, params.best_valid_epoch)
     if params.train_loss < params.best_train_loss:
         params.best_train_epoch = params.cur_epoch
         params.best_train_loss = params.train_loss
@@ -1043,8 +1054,9 @@ def activity_frame_timing(params):
 
     # The Conv2d frontend sees nine 10 ms Fbank frames at a time, with stride
     # two. The second frontend frame in the output pair ends at Fbank index 10.
-    # Zipformer ConvNeXt (and noncausal Zapformer) reads three more 20 ms frames.
-    right_context = 0.060 if params.encoder_type == "zipformer" or not params.causal else 0.0
+    # Symmetric ConvNeXt frontends read three extra 20 ms frames.
+    causal_frontend = params.causal and (params.encoder_type == "zapformer" or params.get("strict_streaming"))
+    right_context = 0.0 if causal_frontend else 0.060
     # Frame 0 is centered at 5 ms and has a 25 ms analysis window.
     return 0.1175 + right_context, 0.040
 
@@ -1155,15 +1167,11 @@ def run(rank, world_size, args):
 
     scheduler = Eden(optimizer, params.lr_batches, params.lr_epochs)
 
-    if checkpoints and "optimizer" in checkpoints:
+    if checkpoints and checkpoints.get("optimizer"):
         logging.info("Loading optimizer state dict")
         optimizer.load_state_dict(checkpoints["optimizer"])
 
-    if (
-        checkpoints
-        and "scheduler" in checkpoints
-        and checkpoints["scheduler"] is not None
-    ):
+    if checkpoints and checkpoints.get("scheduler"):
         logging.info("Loading scheduler state dict")
         scheduler.load_state_dict(checkpoints["scheduler"])
 
@@ -1194,7 +1202,7 @@ def run(rank, world_size, args):
         )
 
     scaler = GradScaler(enabled=params.use_fp16, init_scale=1.0, device='cuda')
-    if checkpoints and "grad_scaler" in checkpoints:
+    if params.use_fp16 and checkpoints and checkpoints.get("grad_scaler"):
         logging.info("Loading grad scaler state dict")
         scaler.load_state_dict(checkpoints["grad_scaler"])
 
@@ -1272,7 +1280,7 @@ def display_and_save_batch(
 
     logging.info(f"features shape: {features.shape}")
 
-    y = sp.encode(supervisions, out_type=int)
+    y = sp.encode([text.replace(SEGMENT_TAG, "") for text in supervisions], out_type=int)
     num_tokens = sum(len(i) for i in y)
     logging.info(f"num tokens: {num_tokens}")
 
@@ -1327,8 +1335,6 @@ def main():
     args = parser.parse_args()
     if args.use_cr_ctc:
         args.use_ctc = True
-    if not math.isfinite(args.cr_loss_scale) or args.cr_loss_scale < 0:
-        parser.error("--cr-loss-scale must be finite and nonnegative")
     if not args.exp_dir:
         args.exp_dir = "exp_smoothconv_dual_v3"
         if args.encoder_type != "zipformer":
@@ -1342,8 +1348,15 @@ def main():
         parser.error("--smoothconv-fbank-dir is required")
     if args.lang is None:
         parser.error("--lang is required")
-    if args.floor_loss_scale < 0:
-        parser.error("Floor loss scale must be nonnegative")
+    if args.warm_step < 0:
+        parser.error("--warm-step must be nonnegative")
+    if not args.use_transducer and not args.use_ctc:
+        parser.error("Enable at least one ASR head with --use-transducer or --use-ctc")
+    for name in ("floor_loss_scale", "vad_loss_scale", "vap_loss_scale", "ctc_loss_scale",
+                 "simple_loss_scale", "cr_loss_scale"):
+        value = getattr(args, name)
+        if not math.isfinite(value) or value < 0:
+            parser.error(f"--{name.replace('_', '-')} must be finite and nonnegative")
     frontend = "linear" if args.use_raw_wav else "conv"
     if args.encoder_embed_type not in (None, frontend):
         parser.error(f"This input mode requires --encoder-embed-type {frontend}")

@@ -11,7 +11,7 @@ python dual_channel_asr_train.py \
   --num-epochs 60 \
   --start-epoch 1 \
   --use-fp16 false \
-  --exp-dir zipformer_smooth/exp_v3 \
+  --exp-dir zipformer_smooth/exp_v3_strict \
   --max-duration 200 \
   --drop-last false \
   --causal true \
@@ -20,14 +20,14 @@ python dual_channel_asr_train.py \
   --lang-type bpe \
   --encoder-type zipformer \
   --use-raw-wav false \
-  --strict-streaming false \
-  --chunk-size 32 \
+  --strict-streaming true \
+  --chunk-size 2 \
   --left-context-frames 256 \
   --use-transducer true \
   --use-ctc false \
   --positional-embedding relative \
   --num-encoder-layers "$num_encoder_layers" \
-  --downsampling-factor 1,2,4,8,4,2 \
+  --downsampling-factor 1,2,2,2,2,2 \
   --use-local-context true \
   --use-long-context true \
   --interaction-layers 4 \

@@ -220,7 +220,7 @@ WAV 模式仍读取窗口清单中的录音路径、窗口边界和标签，直�
 
 [Encoder 工厂](model/encoders/factory.py) 根据[配置](model/encoders/config.py) 同时建立前端、Encoder 并确定任务头的输入维度。
 
-| 配置 | Zipformer2 代码默认（M） | Zipformer2 训练脚本（L） | [Zapformer](model/encoders/zapformer/zapformer.py) 默认 |
+| 配置 | Zipformer2 代码默认（M） | Zipformer2 参考配置（L） | [Zapformer](model/encoders/zapformer/zapformer.py) 默认 |
 |---|---|---|---|
 | 每个 stack 的层数 `--num-encoder-layers` | 2, 2, 3, 4, 3, 2 | 2, 2, 4, 5, 4, 2 | 6, 8, 20, 8 |
 | 内部下采样因子 `--downsampling-factor` | 1, 2, 4, 8, 4, 2 | 同左 | 1, 2, 4, 2 |
@@ -230,7 +230,7 @@ WAV 模式仍读取窗口清单中的录音路径、窗口边界和标签，直�
 | 输出宽度 D（各 stack 宽度最大值） | 512 | 768 | 768 |
 | 前端 + Encoder 参数量，约 | 6,460 万 | 1.48 亿 | 2.19 亿 |
 
-[Zipformer2](model/encoders/zipformer/zipformer.py) 的 M 配置是代码中的默认值，L 配置写在[训练脚本](scripts/dual_channel_asr_train.sh)里，删除脚本中的四行即可回到 M。各列表长度须与 `--downsampling-factor` 的 stack 数一致。表中参数量不含跨轨交互和任务头。Zapformer 的输出宽度为 `2 × base_dim × embed_multiple`，默认 `2 × 64 × 6`。
+[Zipformer2](model/encoders/zipformer/zipformer.py) 的 M 配置是代码中的默认值，L 配置见上表。[Zipformer 训练脚本](scripts/dual_channel_asr_train_zipformer.sh) 使用 M 的层数和宽度，严格流式下采样因子为 `1,2,2,2,2,2`。各列表长度须与 `--downsampling-factor` 的 stack 数一致。表中参数量不含跨轨交互和任务头。Zapformer 的输出宽度为 `2 × base_dim × embed_multiple`，默认 `2 × 64 × 6`。
 
 ### 位置编码与对话融合
 
@@ -263,7 +263,7 @@ WAV 模式仍读取窗口清单中的录音路径、窗口边界和标签，直�
 
 | 实验 | 修改的参数 |
 |---|---|
-| Zipformer | `--encoder-type zipformer --strict-streaming false --chunk-size 32`，按需调整层数和下采样 |
+| Zipformer | `bash scripts/dual_channel_asr_train_zipformer.sh`，用 `--num-encoder-layers 2,2,4,5,4,2` 调整六个阶段的层数 |
 | WAV 输入 + 绝对位置编码 | `--strict-streaming false --use-raw-wav true --positional-embedding absolute`，适当降低 `--max-duration` |
 | 非因果 Encoder | `--strict-streaming false --causal false` |
 | 多卡 | `--world-size N`，需要足够的可见 GPU 和 NCCL |
@@ -290,7 +290,7 @@ L = w_simple × L_simple_RNNT + w_pruned × L_pruned_RNNT + w_ctc × L_CTC + w_c
 
 | 任务 | 控制参数 | 默认行为 |
 |---|---|---|
-| RNN-T | `--use-transducer true` | 前 2,000 步 simple 权重从 1 降至 0.5，pruned 权重从 0.1 升至 1 |
+| RNN-T | `--use-transducer true` | 前 2,000 步（`--warm-step` 可调，设 0 直接使用最终权重） simple 权重从 1 降至 0.5，pruned 权重从 0.1 升至 1 |
 | CTC | `--use-ctc true` | 默认关闭。联合训练权重 0.2。若同时指定 `--use-transducer false`，CTC 权重为 1 |
 | CR-CTC | `--use-cr-ctc true --cr-loss-scale 0.2` | 仅训练时开启，自动启用 CTC。两份增强视图共享同一时间轴，同轨有效帧做双向 KL |
 | Floor | `--floor-loss-scale 0.2` | 仅在有效事件位置计算相对归属交叉熵 |
@@ -301,7 +301,7 @@ L = w_simple × L_simple_RNNT + w_pruned × L_pruned_RNNT + w_ctc × L_CTC + w_c
 
 ### 保存与恢复
 
-实验目录下的 `epoch-N.pt` 保存模型、训练配置、优化器和调度器等状态。训练循环会在验证间隔或轮末验证，并维护 `best-train-loss.pt` 和 `best-valid-loss.pt`。最佳验证损失与最低 CER 或最低标记错误率可能对应不同轮次。
+实验目录下的 `epoch-N.pt` 保存模型、训练配置、优化器和调度器等状态。训练循环按间隔和轮末执行验证。训练损失使用全轮累计值，验证采用预热结束后的固定 RNN-T 权重。只用轮末验证结果选择最佳模型，并维护 `best-train-loss.pt` 和 `best-valid-loss.pt`。从旧统计口径的检查点续训时，保留训练步数和优化器状态，重新记录最佳损失。最佳验证损失与最低 CER 或最低标记错误率可能对应不同轮次。
 
 续训时把脚本中的 `--start-epoch` 改为已有最大轮次加 1，其余参数保持不变。续训需保留原实验的模型、位置编码、词表、窗口和输入配置。当前配对采样器只支持按轮恢复，轮内检查点可用于推理。
 
@@ -335,7 +335,18 @@ RNN-T 支持 `greedy_search` 和 `modified_beam_search`，训练过 CTC 头时�
 
 离线解码按窗口进行。流式解码默认连续回放每条完整录音，`--no-continuous` 可改用窗口。Fbank 路径默认读取检查点中的配置，可通过 `--smoothconv-fbank-dir` 覆盖，VAD 清单目录可用 `--activity-manifest-dir` 指定。
 
-v3 的训练脚本使用严格因果的 Fbank Zapformer 和 RNN-T，流式解码默认用 greedy search。每次声学更新消耗两个 50 Hz 帧，整个声学块在同一个 40 ms 决策点结束。单文件模式以 80 ms 读取 16 kHz 双轨 WAV，首个模型决策的声学观察点为 117.5 ms。前端、声学编码器、两级跨轨交互和 RNN-T 解码器按会话保留状态。CTC 仍可显式启用。现有非因果、原始波形和 Beam 解码可继续用于转写预览。
+两份 v3 训练脚本均使用严格因果的 Fbank 前端、RNN-T、`--chunk-size 2` 和 `--left-context-frames 256`。流式解码使用 `--stream-mode auto`，默认用 greedy search。每次声学更新消耗两个 50 Hz 帧，整个声学块在同一个 40 ms 决策点结束。单文件模式以 80 ms 读取 16 kHz 双轨 WAV，首个模型决策的声学观察点为 117.5 ms。前端、声学编码器、两级跨轨交互和 RNN-T 解码器按会话保留状态。CTC 仍可显式启用。严格流式检查点可用 greedy search 或已训练的 CTC 头。Beam 预览仅适用于非严格流式检查点。
+
+新 Zipformer 的 ConvNeXt 按时间仅做左填充，训练与流式缓存使用相同的 6 帧历史。新实验写入 `zipformer_smooth/exp_v3_strict`，从第 1 轮开始。旧 Zipformer 检查点仍按原有对称前端和缓存块大小解码。两份解码脚本逐行列出参数，默认读取各自的 `best-valid-loss.pt`，在 test 集按完整会话解码。需要中间结果时加 `--no-final-only`。
+
+```bash
+bash scripts/dual_streaming_decode_zipformer.sh
+bash scripts/dual_streaming_decode_zapformer.sh
+
+# 对比同一轮的前 10 条完整录音
+bash scripts/dual_streaming_decode_zipformer.sh --epoch 30 --limit 10 --final-only
+bash scripts/dual_streaming_decode_zapformer.sh --epoch 30 --limit 10 --final-only
+```
 
 流式结果的 `events` 只包含本次确认的事件。稳定前缀出现 Turn 时闭合本轨片段，另一轨继续积累。事件包含 `speaker`、`turn_state`、`segment_text`、`floor_probs`、`floor_holder` 和 `asr_delta`。实质发言提交正文并更新持有者，附和保留片段、沿用原持有者，首次附和的持有者为空。同帧双方实质发言时标记冲突，持有者未知。未闭合文本仍保留在 `lanes`。Floor 概率只供参考。
 
@@ -347,6 +358,17 @@ v3 的训练脚本使用严格因果的 Fbank Zapformer 和 RNN-T，流式解码
 |---|---|
 | `predictions.jsonl` | 每行含 `id`、`lanes` 和 `final`。每轨含带标记转写、纯文字和标记序列。严格流式的中间行以 `lanes_are_deltas` 标记本包新增的逐轨转写，末行提供完整逐轨转写。流式每行的 `lanes[c].reference` 是该轨完整参考文本。单 WAV 或被屏蔽的轨道为 `null`，CER 和 Turn 标记错误率只在末行计分。支持事件的流式路径还提供 `events` 和 `asr_delta` |
 | `metrics.json` | `windows`、`lanes_scored`；`cer_percent` 在去掉话轮标记的文本上计算，`I`/`D`/`S` 分别为插入、删除、替换字符数；`tag_error_percent` 为标记序列的编辑距离除以参考标记数。无参考时对应指标为 null |
+
+[双轨评测模块](dual_metrics.py) 在离线和流式解码时自动写入同一个 `metrics.json`。下表中的百分数取值为 0–100，分母为零时写入 `null`。单个无标注 WAV 仅统计解码条数和非空轨数。为便于比较完整录音，使用同一 split 和相同窗口配置，重叠窗口中的帧会按窗口分别计分。
+
+| 字段 | 计分方式 |
+|---|---|
+| `turn` | 每轨按 Turn 序列做最小编辑距离对齐，统计四类的 Precision、Recall、F1 和整体 Micro/Macro F1。混淆矩阵的行是真值、列是预测，顺序见 `labels`。`gap` 行对应插入，列对应删除。该指标只衡量标签顺序和类别，不衡量时间偏差 |
+| `vad` | 每轨有效帧按概率 ≥ 0.5 判断活动，汇总 TP、FP、FN、TN、准确率、Precision、Recall、F1、漏检率及误报率。`by_lane` 按 A/B 拆分 |
+| `vap` | `joint_accuracy_percent` 对比 256 类联合分布的最大概率类别与参考编码。其余二分类指标将联合概率边缘化，对每个活动位以 0.5 为阈值。`by_lane` 按 A/B 和未来 0–200、200–600、600–1200、1200–2000 ms 分解 |
+| `floor` | 在有标注的事件帧上评估 Floor 头的自己/对方分类，`events` 为有效监督位置数。提交规则产生的 `floor_holder` 独立于该分类指标 |
+
+流式评测在模型前向时收集所有新增帧，跳过填充和未知标签。历史重算模式只计最终前缀。`--final-only` 只控制输出行数。已有 `predictions.jsonl` 只保留活动快照，补算完整帧指标需要重新解码。
 
 **中文评估注意事项**。CER 按字符逐一计分，并忽略普通空格和全角空格；`<pause>` 不算话轮标记，会按字符计入 CER；标点与其他字符保留。若需要统一标点、数字或特殊标签，请在计算前对参考文本和预测文本进行相同的规范化。
 

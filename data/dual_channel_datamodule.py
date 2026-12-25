@@ -397,7 +397,7 @@ class DualAsrFbankDataModule:
                 cuts_ch0,
                 max_duration=self.args.max_duration,
                 shuffle=self.args.shuffle,
-                num_buckets=self.args.num_buckets,
+                num_buckets=min(len(cuts_ch0), self.args.num_buckets),
                 drop_last=self.args.drop_last,
             )
         else:
@@ -431,7 +431,7 @@ class DualAsrFbankDataModule:
         return DataLoader(
             self._make_dataset(ch1, train=False),
             batch_size=None,
-            sampler=DynamicBucketingSampler(ch0, max_duration=self.args.max_duration, shuffle=False),
+            sampler=SimpleCutSampler(ch0, max_duration=self.args.max_duration, shuffle=False),
             num_workers=self.args.num_workers,
         )
 

@@ -103,6 +103,7 @@ def main():
                         help="Show Floor, VAD and VAP labels aligned as in training")
     parser.add_argument("--encoder-type", choices=["zapformer", "zipformer"], default="zapformer")
     parser.add_argument("--causal", type=str2bool, default=True)
+    parser.add_argument("--strict-streaming", type=str2bool, default=True)
     parser.add_argument("--use-raw-wav", type=str2bool, default=False)
     parser.add_argument("--sample-rate", type=int, default=16000)
     args = parser.parse_args()

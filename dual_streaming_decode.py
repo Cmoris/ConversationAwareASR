@@ -7,14 +7,17 @@ import torch
 
 import dual_decode as offline
 from dual_channel_asr_train import activity_frame_timing
-from model.dual_stream import StreamRecognition, StrictStreamingSession
+from dual_metrics import FrameScores
+from model.dual_stream import StreamRecognition, StrictStreamingSession, acoustic_caches
 
 
 def get_parser():
     parser = offline.get_parser()
     parser.description = __doc__
     parser.add_argument("--stream-mode", choices=["auto", "cached", "prefix"], default="auto")
-    parser.add_argument("--final-only", action="store_true", help="Skip intermediate predictions")
+    parser.add_argument("--default-checkpoint", help="Checkpoint filename under --exp-dir when no epoch or averaging is requested")
+    parser.add_argument("--final-only", action=BooleanOptionalAction, default=False,
+                        help="Skip intermediate predictions")
     parser.add_argument("--print-transcripts", action="store_true",
                         help="Print each final dataset prediction JSON line to stdout")
     parser.add_argument("--continuous", action=BooleanOptionalAction, default=True,
@@ -35,19 +38,13 @@ def encoder_chunks(model, x, params):
         raise ValueError("Cached decoding requires positive chunk size and a positive "
                          "left context divisible by chunk size, e.g. 32 and 256")
     encoder, frontend = model.encoder, model.encoder_embed
-    zap = params.encoder_type == "zapformer"
-    if zap:
-        states = encoder.get_init_caches(2, device)
-        cache = frontend.get_init_cache(2, device)
-    else:
-        states = encoder.get_init_states(2, device)
-        cache = frontend.get_init_states(2, device)
+    cache, states = acoustic_caches(model, params.encoder_type, device)
 
     n = x.size(2)
-    # Both frontends reduce T to (T-7)//2. Zipformer additionally looks
-    # ahead three projected frames for the ConvNeXt depthwise convolution.
+    # Legacy causal Zipformer checkpoints use a symmetric ConvNeXt frontend.
     total = (max(9, n) - 7) // 2
-    window = 2 * chunk + (7 if zap else 13)
+    right = frontend.convnext.right_pad if params.encoder_type == "zipformer" else 0
+    window = 2 * (chunk + right) + 7
     for offset in range(0, total, chunk):
         start = 2 * offset
         end = min(start + window, n)
@@ -114,9 +111,9 @@ def packet_results(packets, tokenizer, final_only, partial_deltas=False):
         yield dict(packet, lanes=lanes)
 
 
-def strict_packets(model, sp, params, args, batch, index):
+def strict_packets(model, sp, params, args, batch, index, frame_sink=None):
     session = StrictStreamingSession(
-        model, sp, params, args.decoding_method)
+        model, sp, params, args.decoding_method, frame_sink)
     if "audio_path" in batch:
         import soundfile as sf
 
@@ -146,10 +143,10 @@ def strict_packets(model, sp, params, args, batch, index):
         start = end
 
 
-def cached_packets(model, sp, params, args, x):
+def cached_packets(model, sp, params, args, x, frame_sink=None):
     recognizer = StreamRecognition(
         model, sp, args.decoding_method, params.blank_id,
-        1000 * activity_frame_timing(params)[0])
+        1000 * activity_frame_timing(params)[0], frame_sink)
     tokens = [[], []]
     for end, final, lanes in encoder_chunks(model, x, params):
         now = round(end * 10 + 7.5)
@@ -169,13 +166,16 @@ def preview(result, final):
     return result
 
 
-def decode_batch(model, sp, params, args, batch):
+def decode_batch(model, sp, params, args, batch, metrics=None):
     if params.get("strict_streaming"):
         if args.stream_mode == "prefix" or args.decoding_method == "modified_beam_search":
             raise ValueError("Strict streaming uses incremental CTC or RNN-T greedy decoding")
         for i in range(len(batch["ids"])):
-            packets = strict_packets(model, sp, params, args, batch, i)
+            scores = FrameScores() if metrics is not None and metrics.has_frame_labels(batch) else None
+            packets = strict_packets(model, sp, params, args, batch, i, scores.add if scores else None)
             for result in packet_results(packets, sp, args.final_only, partial_deltas=True):
+                if scores and result["final"]:
+                    scores.finish(metrics, batch, i)
                 yield i, result
         return
     cached = params.causal and not params.use_raw_wav
@@ -194,8 +194,11 @@ def decode_batch(model, sp, params, args, batch):
     for i, n in enumerate(batch["input_lens"].tolist()):
         x = batch["inputs"][i:i + 1, :, :n].to(args.device)
         if cached and args.decoding_method != "modified_beam_search":
-            for result in packet_results(cached_packets(model, sp, params, args, x),
-                                         sp, args.final_only):
+            scores = FrameScores() if metrics is not None and metrics.has_frame_labels(batch) else None
+            packets = cached_packets(model, sp, params, args, x, scores.add if scores else None)
+            for result in packet_results(packets, sp, args.final_only):
+                if scores and result["final"]:
+                    scores.finish(metrics, batch, i)
                 yield i, result
         elif cached:
             for end, final, history in cached_states(model, x, params):
@@ -203,6 +206,8 @@ def decode_batch(model, sp, params, args, batch):
                     continue
                 lengths = torch.tensor([history.size(2)], device=x.device)
                 encoded = model.forward_dialogue(history, lengths)
+                if final and metrics is not None:
+                    metrics.score_frames(batch, i, encoded)
                 result, = offline.recognize(model, sp, params, args, encoded)
                 yield i, dict(preview(result, final), final=final, input_frames=end, stream_mode="cached")
         else:
@@ -213,6 +218,8 @@ def decode_batch(model, sp, params, args, batch):
                     x[:, :, :end], torch.tensor([end], device=x.device)
                 )
                 result, = offline.recognize(model, sp, params, args, encoded)
+                if end == n and metrics is not None:
+                    metrics.score_frames(batch, i, encoded)
                 unit = "input_samples" if params.use_raw_wav else "input_frames"
                 yield i, dict(preview(result, end == n), final=end == n, stream_mode="prefix", **{unit: end})
 

@@ -47,9 +47,12 @@ class ConvNeXt(nn.Module):
         hidden_ratio: int = 3,
         kernel_size: Tuple[int, int] = (7, 7),
         layerdrop_rate: FloatLike = None,
+        causal: bool = False,
     ):
         super().__init__()
         self.padding = ((kernel_size[0] - 1) // 2, (kernel_size[1] - 1) // 2)
+        self.left_pad = kernel_size[0] - 1 if causal else self.padding[0]
+        self.right_pad = kernel_size[0] - 1 - self.left_pad
         hidden_channels = channels * hidden_ratio
         if layerdrop_rate is None:
             layerdrop_rate = ScheduledFloat((0.0, 0.2), (20000.0, 0.015))
@@ -60,7 +63,7 @@ class ConvNeXt(nn.Module):
             out_channels=channels,
             groups=channels,
             kernel_size=kernel_size,
-            padding=self.padding,
+            padding=(0, self.padding[1]),
         )
 
         self.pointwise_conv1 = nn.Conv2d(
@@ -125,6 +128,7 @@ class ConvNeXt(nn.Module):
         The returned value has the same shape as x.
         """
         bypass = x
+        x = torch.nn.functional.pad(x, (0, 0, self.left_pad, self.right_pad))
         x = self.depthwise_conv(x)
         x = self.pointwise_conv1(x)
         x = self.hidden_balancer(x)
@@ -158,31 +162,13 @@ class ConvNeXt(nn.Module):
             - The returned value has the same shape as x.
             - Updated cached_left_pad.
         """
-        padding = self.padding
-
-        # The length without right padding for depth-wise conv
-        T = x.size(2) - padding[0]
-
+        # The current packet includes right context only for symmetric models.
+        T = x.size(2) - self.right_pad
         bypass = x[:, :, :T, :]
-
-        # Pad left side
-        assert cached_left_pad.size(2) == padding[0], (
-            cached_left_pad.size(2),
-            padding[0],
-        )
-        
+        assert cached_left_pad.size(2) == self.left_pad
         x = torch.cat([cached_left_pad, x], dim=2)
-        # Update cached left padding
-        cached_left_pad = x[:, :, T : padding[0] + T, :]
-        
-        # depthwise_conv
-        x = torch.nn.functional.conv2d(
-            x,
-            weight=self.depthwise_conv.weight,
-            bias=self.depthwise_conv.bias,
-            padding=(0, padding[1]),
-            groups=self.depthwise_conv.groups,
-        )
+        cached_left_pad = x[:, :, T:T + self.left_pad].contiguous()
+        x = self.depthwise_conv(x)
         x = self.pointwise_conv1(x)
         x = self.hidden_balancer(x)
         x = self.activation(x)
@@ -211,6 +197,7 @@ class Conv2dSubsampling(nn.Module):
         layer2_channels: int = 32,
         layer3_channels: int = 128,
         dropout: FloatLike = 0.1,
+        causal: bool = False,
     ) -> None:
         """
         Args:
@@ -265,7 +252,7 @@ class Conv2dSubsampling(nn.Module):
         )
 
         # just one convnext layer
-        self.convnext = ConvNeXt(layer3_channels, kernel_size=(7, 7))
+        self.convnext = ConvNeXt(layer3_channels, kernel_size=(7, 7), causal=causal)
 
         # (in_channels-3)//4
         self.out_width = (((in_channels - 1) // 2) - 1) // 2
@@ -357,7 +344,6 @@ class Conv2dSubsampling(nn.Module):
         # T' = (T-7)//2
         x = self.conv(x)
 
-        # T' = (T-7)//2-3
         x, cached_left_pad = self.convnext.streaming_forward(
             x, cached_left_pad=cached_left_pad
         )
@@ -372,17 +358,7 @@ class Conv2dSubsampling(nn.Module):
         # Now x is of shape (N, T', odim)
         x = self.out_norm(x)
 
-        if torch.jit.is_scripting() or torch.jit.is_tracing():
-            assert self.convnext.padding[0] == 3
-            # The ConvNeXt module needs 3 frames of right padding after subsampling
-            x_lens = (x_lens - 7) // 2 - 3
-        else:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                # The ConvNeXt module needs 3 frames of right padding after subsampling
-                assert self.convnext.padding[0] == 3
-                x_lens = (x_lens - 7) // 2 - 3
-
+        x_lens = (x_lens - 7) // 2 - self.convnext.right_pad
         assert x.size(1) == x_lens.max().item(), (x.shape, x_lens.max())
 
         return x, x_lens, cached_left_pad
@@ -397,7 +373,7 @@ class Conv2dSubsampling(nn.Module):
         It is the cached left padding for ConvNeXt module,
         of shape (batch_size, num_channels, left_pad, num_freqs)
         """
-        left_pad = self.convnext.padding[0]
+        left_pad = self.convnext.left_pad
         freq = self.out_width
         channels = self.layer3_channels
         cached_embed_left_pad = torch.zeros(batch_size, channels, left_pad, freq).to(

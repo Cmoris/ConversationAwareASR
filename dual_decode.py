@@ -1,7 +1,7 @@
 """Decode the tagged transcript of each channel from SmoothConv windows or a stereo WAV.
 
 A decoded Turn token closes the current segment in its own lane.
-Metrics: CER on the text without tags, and tag error rate on the tag sequences.
+Score text, Turn sequences, VAD, VAP and event-level Floor labels.
 
 Example: python dual_decode.py --exp-dir zipformer/exp --epoch 30 --split test
 Use only trusted local training checkpoints (they contain pickled training metadata).
@@ -10,7 +10,6 @@ Use only trusted local training checkpoints (they contain pickled training metad
 import argparse
 import json
 import logging
-import re
 from pathlib import Path, PurePath
 
 import torch
@@ -21,6 +20,7 @@ from torch.utils.data import DataLoader
 from data.dual_channel_datamodule import SmoothConvWindowDataset, load_smoothconv_windows
 from data.tokenizer import Tokenizer
 from dataprocessing.preparedata import LANE_TAGS
+from dual_metrics import DualMetrics, edit_distance, edit_error_counts, split_tags
 from dual_channel_asr_train import get_model, get_parser as training_parser
 from model.dual_search import search
 from model.turn_events import PrefixEvents
@@ -73,6 +73,9 @@ def select_checkpoint(args):
         if args.avg != 1 or args.use_averaged_model:
             raise ValueError("Use --epoch and --exp-dir for averaging")
         return args.checkpoint
+    if (getattr(args, "default_checkpoint", None) and args.epoch is None
+            and args.avg == 1 and not args.use_averaged_model):
+        return args.exp_dir / args.default_checkpoint
     if args.epoch is None:
         epochs = [int(p.stem[6:]) for p in args.exp_dir.glob("epoch-*.pt")
                   if p.stem[6:].isdigit()]
@@ -181,7 +184,7 @@ def batches(args, params):
     window = args.window_duration or params.get("window_duration") or 20.0
     snap = args.window_snap if args.window_snap is not None else params.get("window_snap", 2.0)
     cuts, partners = load_smoothconv_windows(
-        root, args.split, vad_path, None,
+        root, args.split, vad_path, activity_frame_timing(params),
         window, args.window_hop or window, snap,
         whole_recordings=getattr(args, "continuous", False))
     if args.limit:
@@ -191,14 +194,6 @@ def batches(args, params):
     )
     sampler = SimpleCutSampler(cuts, max_duration=args.max_duration, shuffle=False)
     yield from DataLoader(dataset, sampler=sampler, batch_size=None, num_workers=args.num_workers)
-
-
-TAG_PATTERN = re.compile("|".join(map(re.escape, LANE_TAGS)))
-
-
-def split_tags(text):
-    """Return (text without lane tags, tag names in order)."""
-    return TAG_PATTERN.sub("", text), [t[1:-1] for t in TAG_PATTERN.findall(text)]
 
 
 def recognize(model, sp, params, args, out):
@@ -232,74 +227,13 @@ def recognize(model, sp, params, args, out):
     return results
 
 
-def decode_batch(model, sp, params, args, batch):
+def decode_batch(model, sp, params, args, batch, metrics=None):
     out = model.encode_for_inference(batch["inputs"].to(args.device),
                                      batch["input_lens"].to(args.device))
     for i, result in enumerate(recognize(model, sp, params, args, out)):
+        if metrics is not None:
+            metrics.score_frames(batch, i, out, i)
         yield i, dict(result, final=True)
-
-
-def cer_units(text):
-    """Convert text into CER units; ignore whitespace for character counting."""
-    if not isinstance(text, str):
-        return list(text)
-    return list(text.replace(" ", "").replace("\u3000", ""))
-
-
-def edit_distance(reference, hypothesis):
-    reference = cer_units(reference)
-    hypothesis = cer_units(hypothesis)
-    row = list(range(len(hypothesis) + 1))
-    for i, token in enumerate(reference, 1):
-        prev, row = row, [i]
-        for j, other in enumerate(hypothesis, 1):
-            row.append(min(row[-1] + 1, prev[j] + 1, prev[j - 1] + (token != other)))
-    return row[-1]
-
-
-def edit_error_counts(reference, hypothesis):
-    """Return (character_errors, insertions, deletions, substitutions)."""
-    reference = cer_units(reference)
-    hypothesis = cer_units(hypothesis)
-    n, m = len(reference), len(hypothesis)
-    dp = [[0] * (m + 1) for _ in range(n + 1)]
-    for i in range(n + 1):
-        dp[i][0] = i
-    for j in range(m + 1):
-        dp[0][j] = j
-    for i, token in enumerate(reference, 1):
-        for j, other in enumerate(hypothesis, 1):
-            dp[i][j] = min(
-                dp[i - 1][j] + 1,
-                dp[i][j - 1] + 1,
-                dp[i - 1][j - 1] + (token != other),
-            )
-
-    insertions = deletions = substitutions = 0
-    i, j = n, m
-    while i or j:
-        if i and j:
-            if reference[i - 1] == hypothesis[j - 1] and dp[i][j] == dp[i - 1][j - 1]:
-                i -= 1
-                j -= 1
-                continue
-            if dp[i][j] == dp[i - 1][j - 1] + 1:
-                substitutions += 1
-                i -= 1
-                j -= 1
-                continue
-        if i and dp[i][j] == dp[i - 1][j] + 1:
-            deletions += 1
-            i -= 1
-            continue
-        if j and dp[i][j] == dp[i][j - 1] + 1:
-            insertions += 1
-            j -= 1
-            continue
-        break
-
-    character_errors = insertions + deletions + substitutions
-    return character_errors, insertions, deletions, substitutions
 
 
 @torch.inference_mode()
@@ -320,56 +254,30 @@ def run(args, decoder=decode_batch, mode="offline"):
     out = args.output_dir or (args.checkpoint_path.parent / mode /
           f"{args.checkpoint_path.stem}-{suffix}-{args.avg}-{args.decoding_method}-{tag}")
     out.mkdir(parents=True, exist_ok=True)
-    total = lanes_scored = reference_chars = character_errors = insertions = deletions = substitutions = 0
-    decoded_lanes = nonempty_text_lanes = 0
-    reference_tags = tag_errors = 0
+    scorer = DualMetrics()
     predictions = out / "predictions.jsonl"
     logging.info("Writing predictions to %s", predictions.resolve())
     with predictions.open("w", encoding="utf8", buffering=1 if mode == "streaming" else -1) as f:
         batch_source = getattr(args, "batch_source", batches)
         for batch in batch_source(args, params):
-            for i, result in decoder(model, sp, params, args, batch):
+            for i, result in decoder(model, sp, params, args, batch, metrics=scorer):
                 result["id"] = batch["ids"][i]
-                if result["final"]:
-                    total += 1
-                    decoded_lanes += len(result["lanes"])
-                    nonempty_text_lanes += sum(bool(lane["plain_text"].strip())
-                                               for lane in result["lanes"])
-                has_reference = "lane_text" in batch
-                if has_reference or mode == "streaming":
-                    for c, lane in enumerate(result["lanes"]):
-                        ref = (batch["lane_text"][2 * i + c]
-                               if has_reference and batch["asr_valid"][i, c] else None)
-                        if ref is not None:
-                            ref = ref.replace("<seg>", "")
-                        lane["reference"] = ref
-                        if not result["final"] or ref is None:
-                            continue
-                        ref_plain, ref_turns = split_tags(ref)
-                        lanes_scored += 1
-                        reference_chars += len(cer_units(ref_plain))
-                        errors, I, D, S = edit_error_counts(ref_plain, lane["plain_text"])
-                        character_errors += errors
-                        insertions += I
-                        deletions += D
-                        substitutions += S
-                        reference_tags += len(ref_turns)
-                        tag_errors += edit_distance(ref_turns, lane["turns"])
+                scorer.score_transcript(batch, i, result, mode == "streaming")
                 line = json.dumps(result, ensure_ascii=False)
                 f.write(line + "\n")
                 if args.wav or (getattr(args, "print_transcripts", False) and result["final"]):
                     print(line, flush=True)
-    metrics = dict(windows=total, decoded_lanes=decoded_lanes, nonempty_text_lanes=nonempty_text_lanes,
-                   lanes_scored=lanes_scored, reference_chars=reference_chars,
-                   character_errors=character_errors, cer_percent=100 * character_errors / reference_chars if reference_chars else None,
-                   I=insertions, D=deletions, S=substitutions,
-                   reference_tags=reference_tags, tag_errors=tag_errors,
-                   tag_error_percent=100 * tag_errors / reference_tags if reference_tags else None)
+    metrics = scorer.summary()
     (out / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf8")
-    if decoded_lanes and not nonempty_text_lanes:
+    if metrics["decoded_lanes"] and not metrics["nonempty_text_lanes"]:
         logging.warning("All %d final lanes have empty plain_text for checkpoint %s (%s).",
-                        decoded_lanes, args.checkpoint_path, args.decoding_method)
-    logging.info("%s: %s", out, metrics)
+                        metrics["decoded_lanes"], args.checkpoint_path, args.decoding_method)
+    logging.info("%s: CER=%s Turn error=%s Turn macro F1=%s VAD F1=%s "
+                 "VAP bit F1=%s VAP joint accuracy=%s Floor accuracy=%s (percent)",
+                 out, metrics["cer_percent"], metrics["tag_error_percent"],
+                 metrics["turn"]["macro_f1_percent"], metrics["vad"]["f1_percent"],
+                 metrics["vap"]["f1_percent"], metrics["vap"]["joint_accuracy_percent"],
+                 metrics["floor"]["accuracy_percent"])
     return metrics
 
 

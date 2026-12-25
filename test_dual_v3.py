@@ -23,6 +23,37 @@ class TestV3(unittest.TestCase):
                  interaction_left_context=5, long_context_blocks=2)
         cls.params = p
 
+    def test_validation_uses_fixed_weights_and_encoder_lengths(self):
+        p = train.AttributeDict(self.params.copy())
+        model = train.get_model(p).eval()
+        batch = dict(inputs=torch.randn(1, 2, 67, 80), input_lens=torch.tensor([67]),
+                     asr_valid=torch.tensor([[True, False]]), lane_text=["好<complete>", ""])
+        p.batch_idx_train = 1
+        early, info = train.compute_loss(p, model, self.sp, batch, is_training=False)
+        p.batch_idx_train = p.warm_step
+        late, _ = train.compute_loss(p, model, self.sp, batch, is_training=False)
+        torch.testing.assert_close(early, late)
+        self.assertEqual(info["frames"], 15)
+        self.assertAlmostEqual(info["loss"], p.simple_loss_scale * info["simple_loss"]
+                               + info["pruned_loss"] + p.ctc_loss_scale * info["ctc_loss"], places=3)
+
+    def test_silence_and_masked_windows(self):
+        model = train.get_model(self.params)
+        batch = dict(inputs=torch.randn(1, 2, 67, 80), input_lens=torch.tensor([67]),
+                     asr_valid=torch.tensor([[False, False]]), lane_text=["", ""],
+                     vad_labels=torch.ones(1, 2, 15))
+        loss, info = train.compute_loss(self.params, model, self.sp, batch, is_training=True)
+        self.assertEqual(info["asr_count"], 0)
+        self.assertEqual(info["pruned_loss"], 0.)
+        self.assertGreater(loss.item(), 0)
+        loss.backward()
+        self.assertIsNone(model.joiner.output_linear.weight.grad)
+        batch["asr_valid"][0, 1] = True
+        loss, info = train.compute_loss(self.params, model, self.sp, batch, is_training=True)
+        self.assertEqual(info["asr_count"], 1)
+        self.assertGreater(info["pruned_loss"], 0.)
+        self.assertTrue(loss.isfinite())
+
     def test_gradients(self):
         model = train.get_model(self.params)
         labels = torch.full((1, 2, 15), -100)

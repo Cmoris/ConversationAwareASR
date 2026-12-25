@@ -4,8 +4,7 @@ import re
 
 import torch
 
-from dataprocessing.annotate_vad_vap import IGNORE
-from dataprocessing.preparedata import LANE_TAGS, TURN_CLASSES
+from dataprocessing.preparedata import IGNORE, LANE_TAGS, TURN_CLASSES
 
 
 TAG_PATTERN = re.compile("|".join(map(re.escape, LANE_TAGS)))
@@ -88,7 +87,7 @@ class DualMetrics:
     """Accumulate raw counts across recordings, ignoring invalid and padded targets."""
 
     def __init__(self):
-        self.windows = self.decoded_lanes = self.nonempty_text_lanes = self.lanes_scored = 0
+        self.samples = self.decoded_lanes = self.nonempty_text_lanes = self.lanes_scored = 0
         self.reference_chars = self.ins = self.deletions = self.substitutions = 0
         self.tags = (*TURN_CLASSES, "gap")
         self.turn = torch.zeros(len(self.tags), len(self.tags), dtype=torch.long)
@@ -97,7 +96,7 @@ class DualMetrics:
     def score_transcript(self, batch, index, result, streaming):
         final = result["final"]
         if final:
-            self.windows += 1
+            self.samples += 1
         for channel, lane in enumerate(result["lanes"]):
             if final:
                 self.decoded_lanes += 1
@@ -146,7 +145,7 @@ class DualMetrics:
         floor = class_metrics(self.floor, ("self", "other"))
         floor.update(events=int(self.floor.sum()), accuracy_percent=percent(
             int(self.floor.diag().sum()), int(self.floor.sum())))
-        return dict(windows=self.windows, decoded_lanes=self.decoded_lanes,
+        return dict(samples=self.samples, decoded_lanes=self.decoded_lanes,
                     nonempty_text_lanes=self.nonempty_text_lanes, lanes_scored=self.lanes_scored,
                     reference_chars=self.reference_chars, character_errors=errors,
                     cer_percent=percent(errors, self.reference_chars),
@@ -170,7 +169,5 @@ class FrameScores:
             return
         pred = torch.cat(self.parts).cpu()
         self.parts.clear()
-        n = len(pred)
-        if "floor_labels" in batch:
-            ref = batch["floor_labels"][index, :, :n].cpu().T
-            metrics.floor += binary_counts(ref, pred[:len(ref)])
+        ref = batch["floor_labels"][index, :, :len(pred)].cpu().T
+        metrics.floor += binary_counts(ref, pred[:len(ref)])

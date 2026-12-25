@@ -20,8 +20,7 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 
 
-from data.dual_channel_datamodule import DualAsrFbankDataModule as WindowDataModule
-from data_main.dual_channel_datamodule import DualAsrFbankDataModule as SegmentDataModule
+from data.dual_channel_datamodule import DualAsrFbankDataModule
 from dataprocessing.preparedata import LANE_TAGS, SEGMENT_TAG
 from model.decoder import Decoder
 from model.joiner import Joiner
@@ -186,10 +185,6 @@ def get_parser():
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
 
-    parser.add_argument(
-        "--sample-unit", choices=("window", "segment"), default="window",
-        help="Use sliding windows or one annotated segment per paired sample.",
-    )
     parser.add_argument(
         "--world-size",
         type=int,
@@ -798,7 +793,7 @@ def compute_validation_loss(
     if not tot_loss["frames"]:
         raise RuntimeError("Validation produced no encoder frames")
     if not tot_loss["asr_count"]:
-        raise RuntimeError("Validation has no usable ASR lanes. Check annotations and window settings.")
+        raise RuntimeError("Validation has no usable ASR lanes. Check annotations.")
 
     return tot_loss
 
@@ -1009,7 +1004,7 @@ def train_one_epoch(
     if not epoch_loss["frames"]:
         raise RuntimeError("The sampler produced no training batches")
     if not epoch_loss["asr_count"]:
-        raise RuntimeError("The epoch has no usable ASR lanes. Check annotations and window settings.")
+        raise RuntimeError("The epoch has no usable ASR lanes. Check annotations.")
     if (batch_idx + 1) % params.valid_interval:
         valid_info = compute_validation_loss(params, model, sp, valid_dl, world_size)
         logging.info("Epoch %s, validation: %s", params.cur_epoch, valid_info)
@@ -1029,7 +1024,7 @@ def train_one_epoch(
         params.best_train_loss = params.train_loss
 
 
-def activity_frame_timing(params):
+def encoder_frame_timing(params):
     """Return the first frontend observation end and output stride in seconds."""
     if params.use_raw_wav:
         receptive_field = stride = 1
@@ -1171,8 +1166,7 @@ def run(rank, world_size, args):
     if params.inf_check:
         register_inf_check_hooks(model)
 
-    data_module = SegmentDataModule if args.sample_unit == "segment" else WindowDataModule
-    corpus = data_module(args, activity_frame_timing(params))
+    corpus = DualAsrFbankDataModule(args, encoder_frame_timing(params))
     train_cuts = corpus.train_cuts()
 
     # The eager paired cuts support epoch checkpointing without sampler state.
@@ -1318,8 +1312,8 @@ def scan_pessimistic_batches_for_oom(
 def main():
     parser = get_parser()
     Tokenizer.add_arguments(parser)
-    WindowDataModule.add_arguments(parser)
-    
+    DualAsrFbankDataModule.add_arguments(parser)
+
     args = parser.parse_args()
     if args.use_cr_ctc:
         args.use_ctc = True

@@ -1,6 +1,5 @@
 """Regression tests using synthetic WAV/JSON pairs only."""
 
-import gzip
 import json
 from pathlib import Path
 import tempfile
@@ -8,49 +7,10 @@ import unittest
 import wave
 
 from lhotse import CutSet, RecordingSet, SupervisionSet
-import numpy as np
 
-from dataprocessing.annotate_vad_vap import ActivityLabels, build_vad, duplex_native_vad
 from dataprocessing.preparedata import (
     assign_floor, conversation_id, prepare_dataset, prepare_recording, split_conversations,
 )
-
-
-class ActivityLabelsTest(unittest.TestCase):
-    def test_native_duplex_labels_and_shifted_decision(self):
-        native = {"vadFrmLenInMs": 20, "vadFlagPerFrmPerTrack": [[1, 0], [0, 1], [-100, 0]]}
-        self.assertEqual(duplex_native_vad(native, 65, 1000).tolist(),
-                         [[1, 0]] * 2 + [[0, 1]] * 2 + [[-100, 0]] * 2 + [[-100, -100]])
-        vad = np.zeros((300, 2), dtype=np.int8)
-        vad[:16, 0] = 1
-        labels = ActivityLabels(vad, 3000, 1000)
-        self.assertEqual(labels.for_cut(0, 120)["vap_25hz"][0], 128)
-        self.assertEqual(labels.for_cut(0, 120, first_decision_sample=120)["vap_25hz"], [0])
-
-    def test_encoding_and_recording_tail(self):
-        for a, b, code in [(0, 0, 0), (1, 0, 240), (0, 1, 15), (1, 1, 255)]:
-            with self.subTest(a=a, b=b):
-                vad = np.tile([a, b], (6000, 1))
-                labels = ActivityLabels(vad, 60000, 1000).for_cut(0, 60000)
-                self.assertEqual(labels["vap_25hz"], [code] * 1450 + [-100] * 50)
-        vad = np.zeros((205, 2), dtype=np.int8)
-        vad[4:14, 0] = 1  # exactly half of the first future bin
-        vad[4:15, 1] = 1
-        self.assertEqual(ActivityLabels(vad, 2050, 1000).for_cut(0, 40)["vap_25hz"], [8])
-
-    def test_detection_refines_internal_gap_and_preserves_manual_feedback(self):
-        instances = [
-            {"start": 0, "end": 0.6, "channelIndex": 0, "text": "a<pause>b"},
-            {"start": 0.2, "end": 0.25, "channelIndex": 1, "text": "m",
-             "attributes": {"turn": "backchannel"}},
-        ]
-        detected = np.zeros((61, 2), dtype=bool)
-        detected[:10, 0] = True
-        detected[40:60, 0] = True
-        vad = build_vad(instances, 605, 1000, detected=detected)
-        self.assertEqual(vad[20:25].tolist(), [[0, 1]] * 5)
-        self.assertEqual(vad[-1].tolist(), [-100, -100])
-        self.assertEqual(build_vad([], 605, 1000)[0].tolist(), [-100, -100])
 
 
 class AssignFloorTest(unittest.TestCase):
@@ -259,29 +219,6 @@ class PrepareSmoothConvTest(unittest.TestCase):
         self.assertEqual(len(sups), 2)
         self.assertEqual(len(cuts), 2)
 
-    def test_cut_activity_uses_both_lanes_and_future_beyond_the_cut(self):
-        path = self.make_pair(duration=4)
-        data = json.loads(path.read_text(encoding="utf-8"))
-        a, b = data["instances"]
-        a.update(channelIndex=0, start=0.005, end=0.405, text="a")
-        b.update(channelIndex=1, start=0.2, end=3.0, text="b")
-        data["instances"].append({"start": 2.5, "end": 2.6, "channelIndex": 0,
-                                  "sensitiveRedacted": True})
-        path.write_text(json.dumps(data), encoding="utf-8")
-        output = self.root / "output"
-        prepare_dataset(self.root / "input", output, dev_ratio=0, test_ratio=0,
-                        assume_annotated_gaps_silent=True)
-        a_cut, b_cut = CutSet.from_file(output / "smoothconv_cuts_train.jsonl.gz")
-        self.assertEqual(a_cut.custom["vad_25hz"][0], [1, 0])
-        self.assertEqual(a_cut.custom["vad_25hz"][5], [1, 1])
-        self.assertEqual(a_cut.custom["vap_25hz"][0], 135)
-        self.assertEqual(a_cut.custom["vap_25hz"][-1], 15)
-        self.assertEqual(b_cut.custom["vap_25hz"][7], -100)  # future includes redaction
-        with gzip.open(output / "vad_train.jsonl.gz", "rt", encoding="utf-8") as stream:
-            recording = json.loads(stream.readline())
-        self.assertEqual(recording["recording_id"], a_cut.recording_id)
-        self.assertEqual(recording["vad_100hz"][250], [-100, 1])
-
     def test_split_is_reproducible_and_ratios_validated(self):
         self.assertEqual(conversation_id("123_ABC_seg9_active"), "123_ABC")
         self.assertEqual(split_conversations(["a", "b", "c"]),
@@ -291,7 +228,7 @@ class PrepareSmoothConvTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             split_conversations(["a"], dev_ratio=0.7, test_ratio=0.4)
 
-    def test_duplex_diarization_resolves_local_alias_and_supplies_activity(self):
+    def test_duplex_diarization_resolves_local_alias(self):
         original = self.make_pair(duration=4)
         data_root = self.root / "duplex"
         annotation = data_root / "Edu/json/sample.json"
@@ -314,8 +251,6 @@ class PrepareSmoothConvTest(unittest.TestCase):
         prepare_dataset(data_root, output, dataset_format="duplexconv", dev_ratio=0, test_ratio=0)
         a, b = CutSet.from_file(output / "smoothconv_cuts_train.jsonl.gz")
         self.assertEqual([cut.custom["attributes"]["speaker"] for cut in (a, b)], ["A", "B"])
-        self.assertIn([1, 1], a.custom["vad_25hz"])
-        self.assertTrue(all(value != -100 for value in a.custom["vap_25hz"]))
 
 
 if __name__ == "__main__":

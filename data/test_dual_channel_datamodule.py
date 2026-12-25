@@ -13,7 +13,7 @@ from itertools import islice
 import torch
 
 from data.dual_channel_datamodule import DualAsrFbankDataModule, str2bool
-from dataprocessing.annotate_vad_vap import IGNORE
+from dataprocessing.preparedata import IGNORE, TURN_CLASSES
 
 
 def describe(name, value):
@@ -27,7 +27,7 @@ def describe(name, value):
         print(f"  {name}: {type(value).__name__}")
 
 
-def show_labels(name, row, preview, floor=False):
+def show_labels(name, row, preview):
     row = row.long()
     valid = row[row != IGNORE]
     values, counts = valid.unique(return_counts=True)
@@ -36,7 +36,6 @@ def show_labels(name, row, preview, floor=False):
           f"distinct={values.numel()} top_counts={dict(most_common[:8])}")
     if preview:
         print(f"        first frames={row[:preview].tolist()}")
-    if floor:
         indices = (row != IGNORE).nonzero(as_tuple=True)[0][:preview]
         print(f"        event frames (0=self, 1=other)={dict(zip(indices.tolist(), row[indices].tolist()))}")
 
@@ -48,6 +47,11 @@ def show_batch(batch, max_samples, frame_timing, sample_rate, preview):
 
     x = batch["inputs"]
     assert x.ndim in (3, 4) and x.shape[1] == 2, f"Expected paired input, got {tuple(x.shape)}"
+    for i in range(x.size(0)):
+        assert batch["asr_valid"][i].sum() <= 1
+        texts = batch["lane_text"][2 * i:2 * i + 2]
+        assert sum(bool(text) for text in texts) <= 1
+        assert sum(text.count(f"<{turn}>") for text in texts for turn in TURN_CLASSES) <= 1
     print("inputs layout:", "[B, 2, samples]" if x.ndim == 3 else "[B, 2, Fbank frames, bins]")
     print("lane_text order: b0/ch0, b0/ch1, b1/ch0, b1/ch1, ...")
     if frame_timing is not None:
@@ -59,6 +63,12 @@ def show_batch(batch, max_samples, frame_timing, sample_rate, preview):
     for i in range(min(x.size(0), max_samples)):
         print(f"\n  [{i}] {batch['ids'][i]}")
         if cuts:
+            meta = cuts[i].custom
+            channel = meta["target_channel"]
+            turn_id = meta["turn_label_id"]
+            assert not batch["asr_valid"][i, 1 - channel]
+            assert not batch["lane_text"][2 * i + 1 - channel]
+            print(f"      target_channel={channel} turn_label_id={turn_id}")
             print(f"      recording={cuts[i].recording_id} start={cuts[i].start:.2f} "
                   f"dur={cuts[i].duration:.2f}")
         length = batch["input_lens"][i].item()
@@ -78,16 +88,8 @@ def show_batch(batch, max_samples, frame_timing, sample_rate, preview):
             samples = round(duration_ms * sample_rate / 1000)
             frames = max(0, 1 + (samples - first) // step)
             print(f"      label frames={frames}")
-            for name in ("floor_labels",):
-                if name not in batch:
-                    continue
-                labels = batch[name][i, ..., :frames]
-                if labels.ndim == 1:
-                    show_labels(name, labels, preview)
-                else:
-                    for c, row in enumerate(labels):
-                        show_labels(f"{name} ch{c}", row, preview,
-                                    floor=name == "floor_labels")
+            for c, row in enumerate(batch["floor_labels"][i, :, :frames]):
+                show_labels(f"floor_labels ch{c}", row, preview)
 
 
 def main():
@@ -99,7 +101,7 @@ def main():
     parser.add_argument("--num-batches", type=int, default=2)
     parser.add_argument("--max-samples", type=int, default=4)
     parser.add_argument("--preview", type=int, default=8, help="Number of values to preview")
-    parser.add_argument("--with-activity", type=str2bool, default=True,
+    parser.add_argument("--with-floor", type=str2bool, default=True,
                         help="Show Floor labels aligned as in training")
     parser.add_argument("--encoder-type", choices=["zapformer", "zipformer"], default="zapformer")
     parser.add_argument("--causal", type=str2bool, default=True)
@@ -119,12 +121,12 @@ def main():
     args.enable_spec_aug = False
 
     frame_timing = None
-    if args.with_activity:
-        from dual_channel_asr_train import activity_frame_timing, get_params
+    if args.with_floor:
+        from dual_channel_asr_train import encoder_frame_timing, get_params
 
         params = get_params()
         params.update(vars(args))
-        frame_timing = activity_frame_timing(params)
+        frame_timing = encoder_frame_timing(params)
     dm = DualAsrFbankDataModule(args, frame_timing)
     if args.split == "train":
         dl = dm.train_dataloaders(dm.train_cuts())

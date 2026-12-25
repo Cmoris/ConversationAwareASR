@@ -31,8 +31,5 @@ python dual_channel_asr_train.py \
   --interaction-layers 4 \
   --interaction-heads 4 \
   --interaction-left-context 200 \
-  --window-duration 20 \
-  --window-hop 10 \
-  --window-snap 2 \
   --floor-loss-scale 0.2 \
   "$@"

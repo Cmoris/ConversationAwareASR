@@ -461,7 +461,7 @@ class DualAsrModelFbank(nn.Module):
         Args:
           x: (B, 2, T, F) inputs, x_lens: (B,).
           y: ragged transcripts with 2B rows ordered b0c0, b0c1, ...; a valid
-            lane may have an empty transcript (no speech in the window).
+            lane may have an empty transcript (no speech in the segment).
           asr_valid: (B, 2) lanes whose transcript is complete.
           floor_labels: (B, 2, U) frame labels at the encoder frame rate with
             -100 ignored.

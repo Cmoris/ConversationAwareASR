@@ -1,4 +1,4 @@
-"""Decode the tagged transcript of each channel from SmoothConv windows, segments or a stereo WAV.
+"""Decode the tagged transcript of each channel from annotated segments or a stereo WAV.
 
 A decoded Turn token closes the current segment in its own lane.
 Score text, Turn sequences and event-level Floor labels.
@@ -15,15 +15,13 @@ from pathlib import Path, PurePath
 import torch
 from lhotse import Fbank, FbankConfig, Recording
 
-from data.dual_channel_datamodule import DualAsrFbankDataModule as WindowDataModule
-from data_main.dual_channel_datamodule import DualAsrFbankDataModule as SegmentDataModule
+from data.dual_channel_datamodule import DualAsrFbankDataModule
 from data.tokenizer import Tokenizer
 from dataprocessing.preparedata import LANE_TAGS
 from dual_metrics import DualMetrics, edit_distance, edit_error_counts, split_tags
-from dual_channel_asr_train import get_model, get_parser as training_parser
+from dual_channel_asr_train import encoder_frame_timing, get_model, get_parser as training_parser
 from model.dual_search import search
 from model.turn_events import PrefixEvents
-from dual_channel_asr_train import activity_frame_timing
 from utils.checkpoint import (
     average_checkpoints, average_checkpoints_with_averaged_model, read_checkpoint,
 )
@@ -43,16 +41,6 @@ def get_parser():
     parser.add_argument("--lang", type=Path, help="Override the checkpoint tokenizer directory")
     parser.add_argument("--lang-type", choices=["bpe", "char"])
     parser.add_argument("--smoothconv-fbank-dir", type=Path)
-    parser.add_argument("--activity-manifest-dir", type=Path,
-                        help="Directory with vad_<split>.jsonl.gz, which locates unannotated "
-                             "speech for window samples (default: Fbank parent)")
-    parser.add_argument("--sample-unit", choices=("window", "segment"),
-                        help="Dataset sample unit (default: checkpoint value, or window for old checkpoints)")
-    parser.add_argument("--window-duration", type=float,
-                        help="Default: the training window duration")
-    parser.add_argument("--window-hop", type=float,
-                        help="Default: the window duration (non-overlapping windows)")
-    parser.add_argument("--window-snap", type=float, help="Default: the training value")
     parser.add_argument("--split", choices=["dev", "test", "train"], default="test")
     parser.add_argument("--wav", type=Path, help="Decode a single stereo file instead of a split")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -179,33 +167,11 @@ def batches(args, params):
     if not root.is_dir():
         raise FileNotFoundError(f"Fbank directory {root} does not exist; set --smoothconv-fbank-dir to its local path")
     options = argparse.Namespace(**vars(args))
-    options.sample_unit = args.sample_unit or params.get("sample_unit", "window")
     options.smoothconv_fbank_dir = root
     options.use_raw_wav = params.use_raw_wav
     options.sample_rate = params.sample_rate
     options.return_cuts = False
-    if options.sample_unit == "segment":
-        if getattr(args, "continuous", False):
-            raise ValueError("--continuous needs full recordings; use --no-continuous for segments")
-        data_module = SegmentDataModule
-    elif options.sample_unit == "window":
-        data_module = WindowDataModule
-        saved_vad_dir = None if args.smoothconv_fbank_dir else params.get("activity_manifest_dir")
-        vad_dir = args.activity_manifest_dir or configured_path(saved_vad_dir or root.parent)
-        vad_path = vad_dir / f"vad_{args.split}.jsonl.gz"
-        if not vad_path.is_file():
-            raise FileNotFoundError(f"VAD manifest {vad_path} does not exist; set --activity-manifest-dir")
-        options.activity_manifest_dir = vad_dir
-        # Streaming defaults to a full recording, offline to bounded windows.
-        if getattr(args, "continuous", False) is None:
-            options.continuous = True
-        options.window_duration = args.window_duration or params.get("window_duration") or 20.0
-        options.window_hop = args.window_hop or options.window_duration
-        if args.window_snap is None:
-            options.window_snap = params.get("window_snap", 2.0)
-    else:
-        raise ValueError(f"Unknown checkpoint sample unit: {options.sample_unit}")
-    corpus = data_module(options, activity_frame_timing(params))
+    corpus = DualAsrFbankDataModule(options, encoder_frame_timing(params))
     yield from corpus.inference_dataloader(args.split, args.limit)
 
 
@@ -221,7 +187,7 @@ def recognize(model, sp, params, args, out):
             plain, turns = split_tags(text)
             lanes.append(dict(text=text, plain_text=plain, turns=turns))
         result = dict(lanes=lanes)
-        first, step = activity_frame_timing(params)
+        first, step = encoder_frame_timing(params)
         tracker = PrefixEvents(sp)
         by_frame = {}
         for c in range(2):

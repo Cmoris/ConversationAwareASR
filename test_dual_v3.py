@@ -1,13 +1,21 @@
 """V3 path separation, gated decoding and event supervision."""
+import argparse
+import json
+import subprocess
+import sys
+import tempfile
 import unittest
+import wave
+from pathlib import Path
 from types import SimpleNamespace
 
 import torch
 
 import dual_channel_asr_train as train
 import dual_decode
-from data.dual_channel_datamodule import floor_targets
+from data.dual_channel_datamodule import DualAsrFbankDataModule
 from data.tokenizer import Tokenizer
+from dataprocessing.preparedata import prepare_dataset
 from model.dual_stream import StreamRecognition
 from model.turn_events import PrefixEvents
 from test_dual_decode import small_model
@@ -37,7 +45,7 @@ class TestV3(unittest.TestCase):
         self.assertAlmostEqual(info["loss"], p.simple_loss_scale * info["simple_loss"]
                                + info["pruned_loss"] + p.ctc_loss_scale * info["ctc_loss"], places=3)
 
-    def test_silence_and_masked_windows(self):
+    def test_silence_and_masked_segments(self):
         model = train.get_model(self.params)
         batch = dict(inputs=torch.randn(1, 2, 67, 80), input_lens=torch.tensor([67]),
                      asr_valid=torch.tensor([[False, False]]), lane_text=["", ""],
@@ -201,13 +209,49 @@ class TestV3(unittest.TestCase):
         self.assertEqual(event["asr_delta"], "好")
         self.assertEqual(event["floor_holder"], "B")
 
+    def test_annotation_to_training_batch(self):
+        """Raw WAV/JSON through manifests, Fbank and the loader to one loss."""
+        def segment(name, channel, start, end, turn):
+            return dict(id=name, channelIndex=channel, start=start, end=end, text="好",
+                        attributes=dict(speaker=f"S{channel}", turn=turn))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "raw").mkdir()
+            with wave.open(str(root / "raw/a_seg1.wav"), "wb") as f:
+                f.setparams((2, 2, 16000, 0, "NONE", "NONE"))
+                f.writeframes(torch.randint(-9000, 9000, (48000, 2), dtype=torch.int16).numpy().tobytes())
+            (root / "raw/a_seg1.json").write_text(json.dumps(dict(instances=[
+                segment("a", 0, 0.0, 1.0, "complete"),
+                segment("b", 1, 1.2, 1.6, "backchannel"),
+                segment("c", 1, 2.0, 2.8, "incomplete"),
+            ])), encoding="utf-8")
+            cuts_dir = root / "cuts"
+            prepare_dataset(root / "raw", cuts_dir, text_mode="raw", dev_ratio=0, test_ratio=0)
+            subprocess.run([sys.executable, "-m", "dataprocessing.compute_fbank", "--manifest-dir",
+                            str(cuts_dir), "--splits", "train"], check=True, capture_output=True)
+            parser = argparse.ArgumentParser()
+            DualAsrFbankDataModule.add_arguments(parser)
+            args = parser.parse_args(["--smoothconv-fbank-dir", str(cuts_dir / "fbank"),
+                                      "--num-workers", "0"])
+            timing = train.encoder_frame_timing(self.params)
+            corpus = DualAsrFbankDataModule(args, timing)
+            batch = next(iter(corpus.valid_dataloaders(corpus.train_cuts())))
+        self.assertEqual(batch["lane_text"], ["好<complete>", "", "", "好<backchannel>",
+                                              "", "好<incomplete>"])
+        self.assertEqual(batch["asr_valid"].tolist(), [[True, False], [False, True], [False, True]])
+        # The holder after each segment end: own turn, the partner's floor, own turn.
+        floors = [row[row != -100].tolist() for row in batch["floor_labels"]]
+        self.assertEqual(floors, [[0], [1], [0]])
+        for row, (channel, seconds) in zip(batch["floor_labels"], [(0, 1.0), (1, 0.4), (1, 0.8)]):
+            last = int((seconds - timing[0]) / timing[1] + 1e-6)
+            self.assertNotEqual(row[channel, last].item(), -100)
+        loss, info = train.compute_loss(self.params, train.get_model(self.params), self.sp,
+                                        batch, is_training=True)
+        self.assertTrue(loss.isfinite())
+        self.assertEqual(info["asr_count"], 3)
+
     def test_floor(self):
-        def lane(holder):
-            return SimpleNamespace(supervisions=[SimpleNamespace(
-                end=0.15, custom=dict(turn="complete", floor_holder=holder))])
-        targets = floor_targets([lane(0), lane(0)], 0, 16000, 16000, 1880, 640)
-        self.assertEqual(targets[1], [0, 1])
-        self.assertEqual(targets[0], [-100, -100])
         tracker = PrefixEvents(self.sp)
         probs = [[.6, .4], [.1, .9]]
         feedback, complete = self.params.turn_ids[:2]

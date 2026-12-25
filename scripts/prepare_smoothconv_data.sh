@@ -12,7 +12,6 @@ python -m dataprocessing.preparedata \
   --output-dir "$CUTS_DIR" \
   --cut-mode multichannel \
   --sampling-rate 16000 \
-  --assume-annotated-gaps-silent \
   --text-mode raw \
   --dev-ratio 0.1 \
   --test-ratio 0.1 \

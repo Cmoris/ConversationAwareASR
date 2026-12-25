@@ -1,4 +1,4 @@
-"""Stream paired ASR and confirmed Turn events from recordings or a stereo WAV."""
+"""Stream paired ASR and confirmed Turn events from annotated segments or a stereo WAV."""
 
 import logging
 from argparse import BooleanOptionalAction
@@ -6,7 +6,7 @@ from argparse import BooleanOptionalAction
 import torch
 
 import dual_decode as offline
-from dual_channel_asr_train import activity_frame_timing
+from dual_channel_asr_train import encoder_frame_timing
 from dual_metrics import FrameScores
 from model.dual_stream import StreamRecognition, StrictStreamingSession, acoustic_caches
 
@@ -20,8 +20,6 @@ def get_parser():
                         help="Skip intermediate predictions")
     parser.add_argument("--print-transcripts", action="store_true",
                         help="Print each final dataset prediction JSON line to stdout")
-    parser.add_argument("--continuous", action=BooleanOptionalAction, default=None,
-                        help="Replay entire recordings (default for window checkpoints, off for segments)")
     parser.set_defaults(batch_source=batches)
     return parser
 
@@ -146,7 +144,7 @@ def strict_packets(model, sp, params, args, batch, index, frame_sink=None):
 def cached_packets(model, sp, params, args, x, frame_sink=None):
     recognizer = StreamRecognition(
         model, sp, args.decoding_method, params.blank_id,
-        1000 * activity_frame_timing(params)[0], frame_sink)
+        1000 * encoder_frame_timing(params)[0], frame_sink)
     tokens = [[], []]
     for end, final, lanes in encoder_chunks(model, x, params):
         now = round(end * 10 + 7.5)

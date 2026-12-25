@@ -2,7 +2,7 @@
 
 双通道 v3 使用共享的 Zipformer 或 Zapformer 编码器，两轨各自保留声学表示和 RNN-T 解码前缀。交互分支负责事件门控、四类 Turn 和事件级 Floor。训练继续使用现有双轨清单、Fbank 和词表。
 
-本文覆盖 [数据构建](#数据构建)、[模型架构](#模型架构)、[训练流程](#训练流程) 和 [解码与评估](#解码与评估)。已有整段 Fbank、VAD 清单和词表时，可直接从训练开始。
+本文覆盖 [数据构建](#数据构建)、[模型架构](#模型架构)、[训练流程](#训练流程) 和 [解码与评估](#解码与评估)。已有逐段 Fbank 和词表时，可直接从训练开始。
 
 ## 快速开始
 
@@ -36,18 +36,18 @@ python dual_channel_asr_train.py `
 ```mermaid
 flowchart LR
     A["同名 JSON 与多通道 WAV"] --> B["按 conversation_id 划分数据"]
-    B --> C["Recording、Supervision 与录音级 VAD 清单"]
-    C --> D["每条录音逐通道提取整段 80 维 Fbank"]
-    D --> E["筛选双人录音，加载时滑窗切分"]
+    B --> C["Recording、Supervision 与逐段 Cut 清单"]
+    C --> D["每个标注段逐通道提取 80 维 Fbank"]
+    D --> E["筛选双人录音，配对两个通道"]
     D --> F["训练集逐段文本 + 话轮标记 → BPE"]
-    E --> G["两轨拼接转写、Floor"]
+    E --> G["目标轨转写、Floor"]
     F --> H["联合训练"]
     G --> H
 ```
 
 [preparedata.py](dataprocessing/preparedata.py) 递归查找 JSON，读取同目录、同文件名的 WAV。当前快照中可用 `edu_10_2ch/1765584008_IyT5DW2WMP_seg9_active.json` 对照原始标注。
 
-以下是**从零构建**的命令。当前工作区已经有对应产物。要做第二套数据，请更换 `$Cuts` 和 `$Lang`，并在后续训练时传入新目录。
+以下是**从零构建**的命令。要做第二套数据，请更换 `$Cuts` 和 `$Lang`，并在后续训练时传入新目录。
 
 ```powershell
 $Data = Join-Path $HOME '.cache\huggingface\hub\datasets--qualialabsAI--SmoothConv\snapshots\cd74b4fca285a66d6ac8c16228d0953ff1e0cda2'
@@ -63,38 +63,31 @@ python -m dataprocessing.preparedata `
 - **数据划分**。从文件名中取第一个 `_seg数字` 之前的部分作为 SmoothConv 会话 ID。同一会话的不同片段始终进入同一个 split。划分按会话数计算。会话数足够时，为每个比例为正的 split 至少分配一个会话，三个会话按默认比例各分到一个 split。
 - **切分**。读取 `instances`，跳过 `sensitiveRedacted=true` 的区间。根据 `start`、`end` 和 `channelIndex` 建立监督，边界对齐到采样点。Recording 记录原始音频和延迟重采样操作。Cut 保留这段时间内的所有通道，监督只属于标注通道。
 - **文本**。`raw` 保留原始标记。判断 `asr_valid` 时会先移除尖括号标签并清理首尾空白。只含 `<pause>` 的段没有有效文本，但有 Turn 时仍以标记进入转写。`plain` 会直接去掉标记，无法再从这些文本学习带停顿的转写。
-- **双轨活动标注**。SmoothConv 和 DuplexConv 的物理双轨录音生成 `vad_{train,dev,test}.jsonl.gz`，按 `recording_id` 保存 `vad_100hz`，形状 `[T,2]`，未知区间为 `-100`。模型不预测 VAD 或 VAP。窗口加载器只用这份清单定位未标注的语音，据此屏蔽 ASR 目标并选择窗口边界，单段加载器（`--sample-unit segment`）不读取它。
 
-没有任何可用片段的录音会记录警告并跳过。默认用人工片段生成粗粒度 VAD，未覆盖和脱敏区间记为 `-100`。确认语音标注完整时可加 `--assume-annotated-gaps-silent`。安装 `silero-vad` 后可用 `--refine-vad-with-silero` 逐轨细化，两种选项互斥。也可以用 [annotate_vad_vap.py](dataprocessing/annotate_vad_vap.py) 单独查看一对 WAV/JSON 的标注。
+没有任何可用片段的录音会记录警告并跳过。
 
-```powershell
-python -m dataprocessing.annotate_vad_vap --annotation example.json --output activity.json
-```
+DuplexConv 从 `json/` 和 `audios/` 下的同名文件构建双轨数据。Turn 来自 `state`，录音级说话人优先取 `speakerGlobal.byChannel`。[数据构造脚本](scripts/prepare_duplexconv_data.sh) 支持通过环境变量设置 `DATA_DIR`，并把 SmoothConv 的训练文本加入共享 BPE。两个数据集共用特征和 BPE 导出脚本。
 
-DuplexConv 从 `json/` 和 `audios/` 下的同名文件构建双轨数据。Turn 来自 `state`，录音级说话人优先取 `speakerGlobal.byChannel`。活动标签优先使用原始帧级 VAD，缺失时使用逐轨说话人时间段，并补入未覆盖的 ASR 发声与附和。[数据构造脚本](scripts/prepare_duplexconv_data.sh) 支持通过环境变量设置 `DATA_DIR`、`CUTS_DIR` 和 `LANG_DIR`。设置 `SMOOTHCONV_CUTS_DIR` 可把 SmoothConv 的训练文本加入共享 BPE。DuplexConv 与 SmoothConv 共用特征和 BPE 导出脚本，切换到窗口数据后两者都需要重建。
-
-### 2. 按物理通道提取整段 Fbank
+### 2. 按物理通道提取逐段 Fbank
 
 ```powershell
 python -m dataprocessing.compute_fbank --manifest-dir $Cuts --splits train dev test
 ```
 
-[compute_fbank.py](dataprocessing/compute_fbank.py) 从 `recordings_{split}` 和 `supervisions_{split}` 为每条录音建立一个覆盖全长的多通道 Cut，解码一次音频，每个物理通道单独保存一份整段 `[T,80]` 特征和 MonoCut。各通道沿用相同的 Cut ID，并带上本通道的全部 supervision。窗口在训练加载时再切分，不会重复提取特征。
+[compute_fbank.py](dataprocessing/compute_fbank.py) 读取 `smoothconv_cuts_{split}`，只处理双通道 Cut。每个标注段解码一次音频，两个物理通道各保存一份等长的 `[T,80]` 特征和 MonoCut，并沿用相同的 Cut ID。监督只写入被标注的通道，另一通道作为同步上下文。
 
 ```text
 dataprocessing/
 ├── smoothconv_cuts/
 │   ├── recordings_{train,dev,test}.jsonl.gz
 │   ├── supervisions_{train,dev,test}.jsonl.gz
-│   ├── vad_{train,dev,test}.jsonl.gz
-│   ├── smoothconv_cuts_{train,dev,test}.jsonl.gz（句级 Cut，训练不再使用）
+│   ├── smoothconv_cuts_{train,dev,test}.jsonl.gz（每个标注段一个 Cut）
 │   ├── speech_event_labels.json
 │   ├── turn_labels.json
 │   ├── prepare_summary.json
 │   └── fbank/{train,dev,test}/
-│       ├── channel_0.jsonl.gz（每条录音一个整段 Cut）
+│       ├── channel_0.jsonl.gz（每个标注段一个 Cut）
 │       ├── channel_1.jsonl.gz
-│       ├── channel_2.jsonl.gz、channel_3.jsonl.gz（有对应通道时）
 │       └── feats…（实际特征存储）
 └── bpe/
     ├── train_text.txt
@@ -105,16 +98,14 @@ dataprocessing/
 
 只检查特征提取时，可额外指定 `--limit 20 --output-dir /tmp/fbank_smoke`。截断的数据可能缺少某一方的说话人标注，无法保证通过后续双人筛选。特征脚本拒绝覆盖已有输出目录，重建前需先移走旧的 `fbank/`。清单保存了音频和特征路径，迁移机器后需检查这些路径。
 
-### 3. 双人筛选与滑窗
+### 3. 双人筛选与配对
 
-[load_smoothconv_windows](data/dual_channel_datamodule.py) 读取两个通道的整段 Cut，并由 `SmoothConvWindowDataset` 组批。录音必须恰好有两个物理通道，每个通道各有一个已知说话人，两人的身份不同。统计时忽略空值和 `unknown`。两通道的帧数必须一致。
+[load_smoothconv_segments](data/dual_channel_datamodule.py) 配对同一标注段的两个通道，并由 `SmoothConvSegmentDataset` 组批。录音必须恰好有两个物理通道，每个通道各有一个已知说话人，两人的身份不同。统计时忽略空值和 `unknown`。两通道的 ID、起止时间和帧数必须一致。
 
-每条录音按 `--window-duration 20` 秒、`--window-hop 10` 秒滑窗。窗口边界若落在任一轨的发声段（含脱敏或未标注的语音）内，会在 `--window-snap 2` 秒范围内移到相邻静音处，因此窗口实际时长约 18 到 22 秒，录音末尾的窗口可能更短。窗口 ID 形如 `{recording_id}/{start:.2f}-{end:.2f}`。
-
-每轨的转写目标由完整落在窗口内的段按时间顺序拼接而成，每段之后接一个标记：
+每个样本对应一个标注段，时长等于该段时长。只有被标注的目标轨有转写，格式为文本加一个标记：
 
 ```text
-这个<incomplete>B C 是多少<complete>人家说了 B C 是多少你就不要说 B C 了<complete>
+这个<incomplete>
 ```
 
 | 标记 | 含义 |
@@ -123,23 +114,23 @@ dataprocessing/
 | `<seg>` | 段有有效文本但缺少 Turn |
 | `<pause>` | 段内停顿，来自原始文本 |
 
-既无有效文本也无 Turn 的段不进入转写。窗口内没有段时转写为空串，仍作为有效目标训练。
+既无有效文本也无 Turn 的段不参与 ASR 训练。
 
 | 监督 | 训练时读取 | 失效时的处理 |
 |---|---|---|
-| ASR | 两轨各自的 `lane_text`，`asr_valid[B,2]` | 若有段跨越窗口边界，或窗口内存在本轨段无法解释的 `-100` 区间（如脱敏语音），该轨在此窗口的 ASR 损失被屏蔽 |
-| Floor | `floor_labels[B,2,U]` | 非事件帧、未知持有者、冲突和补齐帧使用 `-100` |
+| ASR | `lane_text`，`asr_valid[B,2]` | 非目标轨始终屏蔽。目标轨既无有效文本也无 Turn 时屏蔽 |
+| Floor | `floor_labels[B,2,U]` | 只在目标轨的最后一个可用编码帧监督。其余帧、未知持有者、冲突和补齐帧使用 `-100` |
 
 DataModule 始终按 `[通道 0, 通道 1]` 排列输入，`lane_text` 按 `b0c0, b0c1, b1c0, …` 排列。`floor_labels` 保持两轨的物理顺序，0 表示本轨，1 表示对方。
 
 Turn 类别在 [preparedata.py](dataprocessing/preparedata.py) 的 `TURN_CLASSES` 中写死为 `backchannel`、`complete`、`incomplete`、`wait`，`LANE_TAGS` 由此生成，SmoothConv 与 DuplexConv 共用。遇到未知类别时构建直接报错。
 
-查看实际窗口和标签：
+查看实际批次和标签：
 
 ```bash
 python -m data.test_dual_channel_datamodule --smoothconv-fbank-dir dataprocessing/smoothconv_cuts/fbank \
   --split dev --num-batches 1 --max-samples 2 --max-duration 60 --num-workers 0 \
-  --return-cuts true --with-activity true
+  --return-cuts true --with-floor true
 ```
 
 ### 4. 从训练集构建 BPE
@@ -156,7 +147,7 @@ python -m dataprocessing.train_bpe_model `
   --user-defined-symbol '<wait>' --user-defined-symbol '<seg>'
 ```
 
-[bpe_training_text.py](dataprocessing/bpe_training_text.py) 从整段 Fbank 清单中导出双人训练集的每个段，格式与训练转写一致（文本加标记），每段一行。所有标记都须作为 `--user-defined-symbol` 传入，保证各自是一个独立 token。[train_bpe_model.py](dataprocessing/train_bpe_model.py) 默认训练 unigram，因此复现当前 BPE 时要显式指定 `--model-type bpe`。脚本同时生成 `bpe.model` 和 `tokens.txt`。当前训练和贪心解码无需额外构建词典或 LG 图。
+[bpe_training_text.py](dataprocessing/bpe_training_text.py) 从逐段 Fbank 清单中导出双人训练集的每个段，格式与训练转写一致（文本加标记），每段一行。所有标记都须作为 `--user-defined-symbol` 传入，保证各自是一个独立 token。[train_bpe_model.py](dataprocessing/train_bpe_model.py) 默认训练 unigram，因此复现当前 BPE 时要显式指定 `--model-type bpe`。脚本同时生成 `bpe.model` 和 `tokens.txt`。当前训练和贪心解码无需额外构建词典或 LG 图。
 
 | 特殊符号 | 当前 ID | 用途 |
 |---|---:|---|
@@ -170,7 +161,7 @@ python -m dataprocessing.train_bpe_model `
 
 ### 5. 当前数据规模
 
-下表为 SmoothConv 改用窗口数据之前的句级历史统计，依据本地 `prepare_summary.json`、`verification_report.json` 和三个 split 的 Cut 清单统计。全量共有 2,503 条录音、129,798 个 Cut，其中双通道录音 1,638 条、三通道 626 条、四通道 239 条。录音数和段数仍可参考；窗口数和被屏蔽的轨数在加载时打印到日志（`SmoothConv {split}: N two-speaker recordings, M windows, ASR masked lanes [a, b]`）。
+下表依据本地 `prepare_summary.json` 和三个 split 的 Cut 清单统计 SmoothConv。全量共有 2,503 条录音、129,798 个 Cut，其中双通道录音 1,638 条、三通道 626 条、四通道 239 条。加载时日志会打印双人录音数和目标段数。
 
 | 阶段 | train | dev | test |
 |---|---:|---:|---:|
@@ -231,7 +222,7 @@ flowchart TD
 | [Fbank](model/dual_model.py) | 每通道 80 维，卷积下采样。少于 9 帧时补齐 | 前端约 50 帧/秒，Encoder 输出约 25 帧/秒 |
 | [WAV](model/dual_model_wav.py) | 共享卷积提取器，每通道 512 维，逐通道投影 | 16 kHz 下感受野 400 个采样点、步长 320，Encoder 输出约 25 帧/秒 |
 
-WAV 模式仍读取窗口清单中的录音路径、窗口边界和标签，直接从原始音频切片。它跳过预计算特征值与 SpecAugment。卷积提取器从头训练，默认梯度倍率为 0.1。Fbank 模式训练时默认对拼接后的特征做 SpecAugment，使两路共享时间变换。
+WAV 模式仍读取通道清单中的录音路径、段边界和标签，直接从原始音频切片。它跳过预计算特征值与 SpecAugment。卷积提取器从头训练，默认梯度倍率为 0.1。Fbank 模式训练时默认对拼接后的特征做 SpecAugment，使两路共享时间变换。
 
 [Encoder 工厂](model/encoders/factory.py) 根据[配置](model/encoders/config.py) 同时建立前端、Encoder 并确定任务头的输入维度。
 
@@ -273,7 +264,7 @@ WAV 模式仍读取窗口清单中的录音路径、窗口边界和标签，直�
 
 ### 启动与切换实验
 
-[训练脚本](scripts/dual_channel_asr_train.sh) 默认使用严格流式 Zapformer、RNN-T、20 秒窗口、每批 200 秒预算和 60 轮训练。运行 `bash scripts/dual_channel_asr_train.sh`，附加参数可覆盖脚本默认值。输出目录为 `zapformer_smooth/exp_v3`。训练和解码仅支持带事件门控与 Floor 头的 v3 检查点。升级旧实验时请使用新目录从第 1 轮训练。验证时会打印一条有标注声道的参考和预测。
+[训练脚本](scripts/dual_channel_asr_train.sh) 默认使用严格流式 Zapformer、RNN-T、每批 200 秒预算和 60 轮训练。运行 `bash scripts/dual_channel_asr_train.sh`，附加参数可覆盖脚本默认值。输出目录为 `zapformer_smooth/exp_v3`。训练和解码仅支持带事件门控与 Floor 头的 v3 检查点。升级旧实验时请使用新目录从第 1 轮训练。验证时会打印一条有标注声道的参考和预测。
 
 | 实验 | 修改的参数 |
 |---|---|
@@ -284,13 +275,13 @@ WAV 模式仍读取窗口清单中的录音路径、窗口边界和标签，直�
 
 每个实验使用独立 `--exp-dir`，避免覆盖已有权重。
 
-使用 DuplexConv 时传入 `--smoothconv-fbank-dir dataprocessing/duplexconv_cuts/fbank` 和 `--lang dataprocessing/shared_bpe`。录音级 VAD 默认从 Fbank 目录的上一级读取。如果特征单独存放，可以用 `--activity-manifest-dir` 指定 VAD 清单目录。
+使用 DuplexConv 时传入 `--smoothconv-fbank-dir dataprocessing/duplexconv_cuts/fbank` 和 `--lang dataprocessing/shared_bpe`。
 
 ### 一次训练迭代
 
-1. 启动时把每条双人录音切成窗口，按时长动态分桶采样，两通道使用同一窗口 ID 对齐。
+1. 启动时配对双人录音的标注段，按时长动态分桶采样，两通道使用同一 Cut ID 对齐。
 2. 将 2B 条带标记的转写编码为 BPE ID，构造 k2 RaggedTensor。训练使用 Floor 标签时，SpecAugment 保留时间和频率遮盖，关闭会移动标签位置的时间扭曲。
-3. ASR 只在 `asr_valid` 为真的轨上计算，空转写也是合法目标（模型需学会在该窗口不输出）。开启 CTC 时还要求编码帧数足够。Floor 只在有标注的事件帧上监督。
+3. ASR 只在 `asr_valid` 为真的轨上计算。开启 CTC 时还要求编码帧数足够。Floor 只在有标注的事件帧上监督。
 4. 按权重合并损失，反向传播，使用 ScaledAdam 更新参数，Eden 调整学习率。支持 CUDA 混合精度。验证时关闭数据增强。
 
 总损失按以下形式组合，未开启的项省略。
@@ -300,7 +291,7 @@ L = w_simple × L_simple_RNNT + w_pruned × L_pruned_RNNT + w_ctc × L_CTC + w_c
   + B × w_floor × L_Floor
 ```
 
-`B` 是窗口数。Floor 的平均损失乘以 `B`，默认权重为 0.2。训练按标注结束点映射到首个可用编码帧监督 Floor。未知持有者、冲突和同轨同帧碰撞忽略。
+`B` 是批内样本数。Floor 的平均损失乘以 `B`，默认权重为 0.2。训练按标注结束点映射到首个可用编码帧监督 Floor。未知持有者、冲突和同轨同帧碰撞忽略。
 
 | 任务 | 控制参数 | 默认行为 |
 |---|---|---|
@@ -308,7 +299,6 @@ L = w_simple × L_simple_RNNT + w_pruned × L_pruned_RNNT + w_ctc × L_CTC + w_c
 | CTC | `--use-ctc true` | 默认关闭。联合训练权重 0.2。若同时指定 `--use-transducer false`，CTC 权重为 1 |
 | CR-CTC | `--use-cr-ctc true --cr-loss-scale 0.2` | 仅训练时开启，自动启用 CTC。两份增强视图共享同一时间轴，同轨有效帧做双向 KL |
 | Floor | `--floor-loss-scale 0.2` | 仅在有效事件位置计算相对归属交叉熵 |
-| 窗口 | `--window-duration 20`、`--window-hop 10`、`--window-snap 2` | 见[双人筛选与滑窗](#3-双人筛选与滑窗) |
 | Zapformer 内部辅助梯度 | `--aux-loss-scale 0.05` | 在反向传播中注入，超过 2,000 步后倍率降至原来的四分之一 |
 
 开启 CR-CTC 联合训练可运行 `bash scripts/dual_channel_asr_train.sh --use-cr-ctc true --exp-dir zapformer_smooth/exp_v3_cr`。两份视图分别对双轨 Fbank 做 SpecAugment，关闭时间扭曲。原始波形或关闭 SpecAugment 时依靠模型内部的随机扰动。序列损失按两份视图取平均，帧标签损失按有效位置取平均。验证与解码使用单份输入。双份前向会增加显存占用，可通过 `--max-duration` 调整批次预算。
@@ -317,14 +307,14 @@ L = w_simple × L_simple_RNNT + w_pruned × L_pruned_RNNT + w_ctc × L_CTC + w_c
 
 实验目录下的 `epoch-N.pt` 保存模型、训练配置、优化器和调度器等状态。训练循环按间隔和轮末执行验证。训练损失使用全轮累计值，验证采用预热结束后的固定 RNN-T 权重。只用轮末验证结果选择最佳模型，并维护 `best-train-loss.pt` 和 `best-valid-loss.pt`。从旧统计口径的检查点续训时，保留训练步数和优化器状态，重新记录最佳损失。最佳验证损失与最低 CER 或最低标记错误率可能对应不同轮次。
 
-续训时把脚本中的 `--start-epoch` 改为已有最大轮次加 1，其余参数保持不变。续训需保留原实验的模型、位置编码、词表、窗口和输入配置。当前配对采样器只支持按轮恢复，轮内检查点可用于推理。
+续训时把脚本中的 `--start-epoch` 改为已有最大轮次加 1，其余参数保持不变。续训需保留原实验的模型、位置编码、词表和输入配置。当前配对采样器只支持按轮恢复，轮内检查点可用于推理。
 
 ## 解码与评估
 
 [离线解码](dual_decode.py) 和 [流式解码](dual_streaming_decode.py) 都从双通道训练检查点恢复配置。以下命令要求对应实验已生成检查点。省略 `--epoch` 时自动选择目录中编号最大的轮次。
 
 ```powershell
-# 先检查 dev 前 10 个窗口
+# 先检查 dev 前 10 个标注段
 python dual_decode.py --exp-dir zipformer/exp --split dev --limit 10
 
 # 测试集，平均第 26 至 30 轮的模型参数
@@ -333,11 +323,11 @@ python dual_decode.py --exp-dir zipformer/exp --epoch 30 --avg 5 --split test
 # 单段双声道文件，将物理通道 1 排在输入首位
 python dual_decode.py --checkpoint zipformer/exp/best-valid-loss.pt --wav example.wav
 
-# v3，按完整会话增量确认事件
+# v3，逐段流式解码并增量确认事件
 python dual_streaming_decode.py --exp-dir zapformer_smooth/exp_v3 --split test --decoding-method greedy_search
 ```
 
-换机器后可以给 Bash 启动脚本传入本机的检查点、词表和 Fbank 路径。脚本会将每条录音的最终 JSON 打印到终端，逐轨文本在 `lanes[0].text` 和 `lanes[1].text`，正式提交的正文在 `asr_delta`。
+换机器后可以给 Bash 启动脚本传入本机的检查点、词表和 Fbank 路径。脚本会将每个样本的最终 JSON 打印到终端，逐轨文本在 `lanes[0].text` 和 `lanes[1].text`，正式提交的正文在 `asr_delta`。
 
 ```bash
 bash scripts/dual_streaming_decode.sh --checkpoint /path/to/best-valid-loss.pt \
@@ -347,17 +337,17 @@ bash scripts/dual_streaming_decode.sh --checkpoint /path/to/best-valid-loss.pt \
 
 RNN-T 支持 `greedy_search` 和 `modified_beam_search`，训练过 CTC 头时也可用 `--decoding-method ctc`。两轨分别解码，`lanes` 按物理通道给出每轨带标记的转写，并拆出去掉标记的文本和标记序列。
 
-离线解码按窗口进行。流式解码默认连续回放每条完整录音，`--no-continuous` 可改用窗口。Fbank 路径默认读取检查点中的配置，可通过 `--smoothconv-fbank-dir` 覆盖，VAD 清单目录可用 `--activity-manifest-dir` 指定。
+离线和流式解码都以标注段为样本，流式解码对每段新建会话。需要跨段的完整对话结果时，用 `--wav` 传入整条双声道录音。Fbank 路径默认读取检查点中的配置，可通过 `--smoothconv-fbank-dir` 覆盖。
 
 两份 v3 训练脚本均使用严格因果的 Fbank 前端、RNN-T、`--chunk-size 2` 和 `--left-context-frames 256`。流式解码使用 `--stream-mode auto`，默认用 greedy search。每次声学更新消耗两个 50 Hz 帧，整个声学块在同一个 40 ms 决策点结束。单文件模式以 80 ms 读取 16 kHz 双轨 WAV，首个模型决策的声学观察点为 117.5 ms。前端、声学编码器、跨轨交互和 RNN-T 解码器按会话保留状态。CTC 仍可显式启用。严格流式检查点可用 greedy search 或已训练的 CTC 头。Beam 预览仅适用于非严格流式检查点。
 
-新 Zipformer 的 ConvNeXt 按时间仅做左填充，训练与流式缓存使用相同的 6 帧历史。新实验写入 `zipformer_smooth/exp_v3_strict`，从第 1 轮开始。旧 Zipformer 检查点仍按原有对称前端和缓存块大小解码。两份解码脚本逐行列出参数，默认读取各自的 `best-valid-loss.pt`，在 test 集按完整会话解码。需要中间结果时加 `--no-final-only`。
+新 Zipformer 的 ConvNeXt 按时间仅做左填充，训练与流式缓存使用相同的 6 帧历史。新实验写入 `zipformer_smooth/exp_v3_strict`，从第 1 轮开始。旧 Zipformer 检查点仍按原有对称前端和缓存块大小解码。两份解码脚本逐行列出参数，默认读取各自的 `best-valid-loss.pt`，在 test 集逐段解码。需要中间结果时加 `--no-final-only`。
 
 ```bash
 bash scripts/dual_streaming_decode_zipformer.sh
 bash scripts/dual_streaming_decode_zapformer.sh
 
-# 对比同一轮的前 10 条完整录音
+# 对比同一轮的前 10 个标注段
 bash scripts/dual_streaming_decode_zipformer.sh --epoch 30 --limit 10 --final-only
 bash scripts/dual_streaming_decode_zapformer.sh --epoch 30 --limit 10 --final-only
 ```
@@ -371,9 +361,9 @@ bash scripts/dual_streaming_decode_zapformer.sh --epoch 30 --limit 10 --final-on
 | 文件 | 如何读取 |
 |---|---|
 | `predictions.jsonl` | 每行含 `id`、`lanes` 和 `final`。每轨含带标记转写、纯文字和标记序列。严格流式的中间行以 `lanes_are_deltas` 标记本包新增的逐轨转写，末行提供完整逐轨转写。流式每行的 `lanes[c].reference` 是该轨完整参考文本。单 WAV 或被屏蔽的轨道为 `null`，CER 和 Turn 标记错误率只在末行计分。支持事件的流式路径还提供 `events` 和 `asr_delta` |
-| `metrics.json` | `windows`、`lanes_scored`；`cer_percent` 在去掉话轮标记的文本上计算，`I`/`D`/`S` 分别为插入、删除、替换字符数；`tag_error_percent` 为标记序列的编辑距离除以参考标记数。无参考时对应指标为 null |
+| `metrics.json` | `samples`、`lanes_scored`；`cer_percent` 在去掉话轮标记的文本上计算，`I`/`D`/`S` 分别为插入、删除、替换字符数；`tag_error_percent` 为标记序列的编辑距离除以参考标记数。无参考时对应指标为 null |
 
-[双轨评测模块](dual_metrics.py) 在离线和流式解码时自动写入同一个 `metrics.json`。下表中的百分数取值为 0–100，分母为零时写入 `null`。单个无标注 WAV 仅统计解码条数和非空轨数。为便于比较完整录音，使用同一 split 和相同窗口配置，重叠窗口中的帧会按窗口分别计分。
+[双轨评测模块](dual_metrics.py) 在离线和流式解码时自动写入同一个 `metrics.json`。下表中的百分数取值为 0–100，分母为零时写入 `null`。单个无标注 WAV 仅统计解码条数和非空轨数。比较实验时使用同一 split。
 
 | 字段 | 计分方式 |
 |---|---|
@@ -389,16 +379,15 @@ bash scripts/dual_streaming_decode_zapformer.sh --epoch 30 --limit 10 --final-on
 ```powershell
 python -m unittest model.test_position_embedding
 python -m model.encoders.test_dual_encoders
-python -m unittest dataprocessing.test_preparedata test_dual_decode test_dual_stream test_dual_v3
+python -m unittest dataprocessing.test_preparedata test_dual_decode test_dual_metrics test_dual_stream test_dual_v3
 ```
 
-这些测试覆盖位置编码、两种前端与 Encoder 的联合训练、短句、缓存及解码文件输出。使用小模型验证计算流程，识别效果需要用正式训练权重评估。
+测试需要 `dataprocessing/bpe` 中的 5,000 词表。这些测试覆盖位置编码、两种前端与 Encoder 的联合训练、短句、缓存及解码文件输出。使用小模型验证计算流程，识别效果需要用正式训练权重评估。
 
 | 现象 | 优先检查 |
 |---|---|
 | 找不到配对通道或样本数过少 | 确认使用 `multichannel`，检查两个通道清单是否来自同一轮构建，是否只生成了少量试跑样本 |
-| 报错 `must hold full recordings; rerun compute_fbank` | `fbank/` 仍是旧的句级特征，移走后重新提取 |
-| 某轨被屏蔽的窗口过多 | 检查 `--window-snap` 是否太小，或该轨是否有大量脱敏、未标注区间 |
+| 报错 `requires per-segment features; rerun compute_fbank` | `fbank/` 仍是旧的整段录音特征，移走后重新提取 |
 | WAV 模式仍要求 Fbank 目录 | 该目录提供通道清单。继续检查清单中的原始 WAV 路径和采样率 |
 | 显存不足 | 先降低 `--max-duration`，再检查最长句、Encoder 规模和输入模式。切换到 Zapformer 时重新测量 |
 | 恢复权重时报维度不匹配 | 核对词表、Encoder、前端和位置编码，确认实验目录正确。旧版带 Turn/Boundary 头、VAD/VAP 头或 LongContextBranch 的检查点不兼容 |

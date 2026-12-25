@@ -6,7 +6,7 @@ import torch
 from lhotse import Fbank, FbankConfig
 
 from data.tokenizer import Tokenizer
-from dual_channel_asr_train import activity_frame_timing, get_model
+from dual_channel_asr_train import encoder_frame_timing, get_model
 from model.dual_stream import StreamingFbank, StrictStreamingSession
 from test_dual_decode import small_model
 
@@ -26,10 +26,10 @@ class TestDualStream(unittest.TestCase):
         torch.manual_seed(3)
         _, params = small_model(encoder)
         first = 0.1775 if encoder == "zipformer" else 0.1175
-        self.assertEqual(activity_frame_timing(params), (first, 0.04))
+        self.assertEqual(encoder_frame_timing(params), (first, 0.04))
         params.update(chunk_size="2", left_context_frames="16", strict_streaming=True,
                       use_ctc=True, use_transducer=False, interaction_left_context=5)
-        self.assertEqual(activity_frame_timing(params), (0.1175, 0.04))
+        self.assertEqual(encoder_frame_timing(params), (0.1175, 0.04))
         model = get_model(params).eval()
         tokenizer = self.tokenizer()
         audio = np.random.default_rng(4).normal(0, .1, (2, 19389)).astype(np.float32)

@@ -7,7 +7,10 @@ import gzip
 import json
 from pathlib import Path
 
-from dataprocessing.preparedata import lane_piece
+if __package__:
+    from .preparedata import lane_piece
+else:
+    from preparedata import lane_piece
 
 
 def iter_cuts(fbank_dir, channel):
@@ -21,7 +24,7 @@ def iter_cuts(fbank_dir, channel):
 
 
 def dyad_recordings(fbank_dir):
-    """Same rule as load_smoothconv_windows: one distinct labelled speaker per channel."""
+    """Same rule as load_smoothconv_segments: one distinct labelled speaker per channel."""
     speakers = defaultdict(lambda: (set(), set()))
     for channel in (0, 1):
         for cut in iter_cuts(fbank_dir, channel):

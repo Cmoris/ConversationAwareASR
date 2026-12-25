@@ -125,53 +125,37 @@ class TestDualDecode(unittest.TestCase):
                         self.assertIn("好", results[-1]["lanes"][0]["text"])
                         self.assertEqual(json.loads(stdout.getvalue().splitlines()[-1]), results[-1])
 
-    def test_dataset_sampling_and_batch_contract(self):
+    def test_dataset_batch_contract(self):
         from unittest.mock import patch
 
         from lhotse import CutSet
         from lhotse.testing.dummies import dummy_cut
 
-        from data import dual_channel_datamodule as windows
-        from data_main import dual_channel_datamodule as segments
+        from data import dual_channel_datamodule as segments
 
         _, params = small_model(strict=True)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "fbank").mkdir()
-            (root / "vad_test.jsonl.gz").touch()
             params.smoothconv_fbank_dir = root / "fbank"
-            params.pop("sample_unit", None)
             left = dummy_cut(1)
             right = dummy_cut(2)
             right.id, right.channel = left.id, 1
             pair = (CutSet.from_cuts([left]), CutSet.from_cuts([right]))
-            left.custom = dict(lane_text=["a", "b"], asr_valid=[True, True])
+            left.custom = dict(lane_text=["", "b"], asr_valid=[False, True],
+                               target_channel=1, turn_label_id=-100)
             features = torch.randn(1, 100, 80), torch.tensor([100])
             with (
-                patch.object(windows, "collate_features", return_value=features) as window_features,
-                patch.object(segments, "collate_features", return_value=features) as segment_features,
-                patch.object(windows, "load_smoothconv_windows", return_value=pair) as window,
-                patch.object(segments, "load_smoothconv_segments", return_value=pair) as segment,
+                patch.object(segments, "collate_features", return_value=features),
+                patch.object(segments, "load_smoothconv_segments", return_value=pair) as load,
             ):
-                args = streaming.get_parser().parse_args([])
-                original = next(streaming.batches(args, params))
-                self.assertTrue(window.call_args.kwargs["whole_recordings"])
-                self.assertTrue(original["asr_valid"].all())
-
-                params.sample_unit = "segment"
-                left.custom = dict(lane_text=["", "b"], asr_valid=[False, True],
-                                   target_channel=1, turn_label_id=-100)
                 for entry in (offline, streaming):
                     args = entry.get_parser().parse_args([])
                     batch = next(entry.batches(args, params))
-                    self.assertEqual(batch.keys(), original.keys())
+                    self.assertEqual(batch["inputs"].shape, (1, 2, 100, 80))
                     self.assertEqual(batch["lane_text"], ["", "b"])
                     self.assertEqual(batch["asr_valid"].tolist(), [[False, True]])
-                    torch.testing.assert_close(batch["inputs"], original["inputs"])
-                self.assertEqual(window_features.call_count, 2)
-                self.assertEqual(segment_features.call_count, 4)
-                self.assertEqual(segment.call_count, 2)
-                window.assert_called_once()
+                self.assertEqual(load.call_count, 2)
 
     def test_streaming_dataset_reference(self):
         with tempfile.TemporaryDirectory() as tmp:

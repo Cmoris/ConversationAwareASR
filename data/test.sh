@@ -6,4 +6,4 @@ python -m data.test_dual_channel_datamodule \
   --max-duration 30 \
   --num-workers 0 \
   --return-cuts true \
-  --with-activity true
+  --with-floor true

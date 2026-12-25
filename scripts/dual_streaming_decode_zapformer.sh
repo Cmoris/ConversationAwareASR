@@ -9,7 +9,6 @@ exp_dir="zapformer_smooth/exp_v3"
   --exp-dir "$exp_dir" \
   --default-checkpoint best-valid-loss.pt \
   --split test \
-  --continuous \
   --stream-mode auto \
   --decoding-method greedy_search \
   --chunk-size 2 \

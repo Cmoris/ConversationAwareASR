@@ -435,13 +435,20 @@ class DualAsrFbankDataModule:
             num_workers=self.args.num_workers,
         )
 
+    def inference_dataloader(self, split: str, limit: Optional[int] = None) -> DataLoader:
+        cuts, partners = self._load_pair(split)
+        if limit:
+            cuts = cuts.subset(first=min(limit, len(cuts)))
+        return self._eval_dataloader((cuts, partners))
+
     def _load_pair(self, split: str) -> Tuple[CutSet, CutSet]:
         directory = (getattr(self.args, "activity_manifest_dir", None)
                      or self.smoothconv_fbank_dir.parent)
         return load_smoothconv_windows(
             self.smoothconv_fbank_dir, split, directory / f"vad_{split}.jsonl.gz",
             self.activity_frame_timing, self.args.window_duration,
-            self.args.window_hop, self.args.window_snap)
+            self.args.window_hop, self.args.window_snap,
+            whole_recordings=getattr(self.args, "continuous", False))
 
     @lru_cache()
     def train_cuts(self) -> Tuple[CutSet, CutSet]:

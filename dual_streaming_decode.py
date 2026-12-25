@@ -20,8 +20,8 @@ def get_parser():
                         help="Skip intermediate predictions")
     parser.add_argument("--print-transcripts", action="store_true",
                         help="Print each final dataset prediction JSON line to stdout")
-    parser.add_argument("--continuous", action=BooleanOptionalAction, default=True,
-                        help="Replay complete recordings from a dataset split")
+    parser.add_argument("--continuous", action=BooleanOptionalAction, default=None,
+                        help="Replay entire recordings (default for window checkpoints, off for segments)")
     parser.set_defaults(batch_source=batches)
     return parser
 

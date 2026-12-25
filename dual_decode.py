@@ -1,4 +1,4 @@
-"""Decode the tagged transcript of each channel from SmoothConv windows or a stereo WAV.
+"""Decode the tagged transcript of each channel from SmoothConv windows, segments or a stereo WAV.
 
 A decoded Turn token closes the current segment in its own lane.
 Score text, Turn sequences, VAD, VAP and event-level Floor labels.
@@ -14,10 +14,9 @@ from pathlib import Path, PurePath
 
 import torch
 from lhotse import Fbank, FbankConfig, Recording
-from lhotse.dataset import SimpleCutSampler
-from torch.utils.data import DataLoader
 
-from data.dual_channel_datamodule import SmoothConvWindowDataset, load_smoothconv_windows
+from data.dual_channel_datamodule import DualAsrFbankDataModule as WindowDataModule
+from data_main.dual_channel_datamodule import DualAsrFbankDataModule as SegmentDataModule
 from data.tokenizer import Tokenizer
 from dataprocessing.preparedata import LANE_TAGS
 from dual_metrics import DualMetrics, edit_distance, edit_error_counts, split_tags
@@ -46,6 +45,8 @@ def get_parser():
     parser.add_argument("--smoothconv-fbank-dir", type=Path)
     parser.add_argument("--activity-manifest-dir", type=Path,
                         help="Directory with vad_<split>.jsonl.gz (default: Fbank parent)")
+    parser.add_argument("--sample-unit", choices=("window", "segment"),
+                        help="Dataset sample unit (default: checkpoint value, or window for old checkpoints)")
     parser.add_argument("--window-duration", type=float,
                         help="Default: the training window duration")
     parser.add_argument("--window-hop", type=float,
@@ -56,7 +57,7 @@ def get_parser():
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--max-duration", type=float, default=60.0, help="Batch duration in seconds")
-    parser.add_argument("--limit", type=int, help="Decode at most this many windows")
+    parser.add_argument("--limit", type=int, help="Decode at most this many samples")
     parser.add_argument("--decoding-method", choices=["greedy_search", "modified_beam_search", "ctc"],
                         help="Defaults to RNN-T greedy when available, otherwise CTC")
     parser.add_argument("--beam", type=int, default=4)
@@ -181,19 +182,30 @@ def batches(args, params):
     vad_path = vad_dir / f"vad_{args.split}.jsonl.gz"
     if not vad_path.is_file():
         raise FileNotFoundError(f"VAD manifest {vad_path} does not exist; set --activity-manifest-dir")
-    window = args.window_duration or params.get("window_duration") or 20.0
-    snap = args.window_snap if args.window_snap is not None else params.get("window_snap", 2.0)
-    cuts, partners = load_smoothconv_windows(
-        root, args.split, vad_path, activity_frame_timing(params),
-        window, args.window_hop or window, snap,
-        whole_recordings=getattr(args, "continuous", False))
-    if args.limit:
-        cuts = cuts.subset(first=min(args.limit, len(cuts)))
-    dataset = SmoothConvWindowDataset(
-        partners, [], False, use_raw_wav=params.use_raw_wav, sample_rate=params.sample_rate,
-    )
-    sampler = SimpleCutSampler(cuts, max_duration=args.max_duration, shuffle=False)
-    yield from DataLoader(dataset, sampler=sampler, batch_size=None, num_workers=args.num_workers)
+    options = argparse.Namespace(**vars(args))
+    options.sample_unit = args.sample_unit or params.get("sample_unit", "window")
+    options.smoothconv_fbank_dir = root
+    options.activity_manifest_dir = vad_dir
+    options.use_raw_wav = params.use_raw_wav
+    options.sample_rate = params.sample_rate
+    options.return_cuts = False
+    if options.sample_unit == "segment":
+        if getattr(args, "continuous", False):
+            raise ValueError("--continuous needs full recordings; use --no-continuous for segments")
+        data_module = SegmentDataModule
+    elif options.sample_unit == "window":
+        data_module = WindowDataModule
+        # Streaming defaults to a full recording, offline to bounded windows.
+        if getattr(args, "continuous", False) is None:
+            options.continuous = True
+        options.window_duration = args.window_duration or params.get("window_duration") or 20.0
+        options.window_hop = args.window_hop or options.window_duration
+        if args.window_snap is None:
+            options.window_snap = params.get("window_snap", 2.0)
+    else:
+        raise ValueError(f"Unknown checkpoint sample unit: {options.sample_unit}")
+    corpus = data_module(options, activity_frame_timing(params))
+    yield from corpus.inference_dataloader(args.split, args.limit)
 
 
 def recognize(model, sp, params, args, out):

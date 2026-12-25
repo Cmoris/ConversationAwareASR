@@ -20,7 +20,8 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 
 
-from data.dual_channel_datamodule import DualAsrFbankDataModule
+from data.dual_channel_datamodule import DualAsrFbankDataModule as WindowDataModule
+from data_main.dual_channel_datamodule import DualAsrFbankDataModule as SegmentDataModule
 from dataprocessing.preparedata import LANE_TAGS, SEGMENT_TAG
 from model.decoder import Decoder
 from model.joiner import Joiner
@@ -193,6 +194,10 @@ def get_parser():
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
 
+    parser.add_argument(
+        "--sample-unit", choices=("window", "segment"), default="window",
+        help="Use sliding windows or one annotated segment per paired sample.",
+    )
     parser.add_argument(
         "--world-size",
         type=int,
@@ -1184,7 +1189,8 @@ def run(rank, world_size, args):
     if params.inf_check:
         register_inf_check_hooks(model)
 
-    corpus = DualAsrFbankDataModule(args, activity_frame_timing(params))
+    data_module = SegmentDataModule if args.sample_unit == "segment" else WindowDataModule
+    corpus = data_module(args, activity_frame_timing(params))
     train_cuts = corpus.train_cuts()
 
     # The eager paired cuts support epoch checkpointing without sampler state.
@@ -1330,7 +1336,7 @@ def scan_pessimistic_batches_for_oom(
 def main():
     parser = get_parser()
     Tokenizer.add_arguments(parser)
-    DualAsrFbankDataModule.add_arguments(parser)
+    WindowDataModule.add_arguments(parser)
     
     args = parser.parse_args()
     if args.use_cr_ctc:

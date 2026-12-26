@@ -1,7 +1,8 @@
 """Prepare SmoothConv cuts and manifests without extracting features.
 
 Each annotation produces one cut with one target supervision. Multichannel cuts
-keep all synchronized channels. Empty transcripts are retained for event tasks.
+keep all synchronized channels. Segments that carry no training target are dropped
+(see drop_reason); prepare_summary.json records how many and how long.
 Every utterance has a fixed-length speech_event_labels vector using the global
 class order in speech_event_labels.json, shared by train/dev/test.
 Turn labels use the fixed TURN_CLASSES order, written to turn_labels.json. Missing turn
@@ -63,6 +64,20 @@ def lane_piece(text, turn, asr_valid):
     return " ".join(text.split()) + (f"<{turn}>" if turn in TURN_CLASSES else SEGMENT_TAG)
 
 
+def drop_reason(custom):
+    """Why a segment is left out of the manifests, or None to keep it."""
+    if custom["asr_valid"]:
+        return None
+    if custom["turn"] is None:
+        return "no_text_no_turn"
+    # A turn on text-free audio of an unidentified speaker is background noise.
+    # Keeping it would teach turn tags on noise and move the floor.
+    speaker = custom["attributes"].get("speaker")
+    if isinstance(speaker, str) and speaker.strip().lower() == "unknown":
+        return "no_text_unknown_speaker"
+    return None
+
+
 def floor_event_type(turn):
     """main: enters the main transcript; feedback: backchannel; unresolved: unknown."""
     if turn in SUBSTANTIVE_TURNS:
@@ -113,13 +128,15 @@ def assign_floor(supervisions, cuts):
 def prepare_recording(annotation_path, data_dir, cut_mode="multichannel",
                       sampling_rate=16000, text_mode="plain", dataset_format="smoothconv",
                       wav_index=None):
-    """Return recording-relative supervisions and cuts with local supervisions."""
+    """Return recording-relative supervisions and cuts with local supervisions.
+
+    Every annotated segment is returned; prepare_dataset filters them and then
+    assigns the floor.
+    """
     if dataset_format == "duplexconv":
-        recording, supervisions, cuts = prepare_duplex_recording(
+        return prepare_duplex_recording(
             annotation_path, data_dir, sampling_rate=sampling_rate,
             text_mode=text_mode, wav_index=wav_index)
-        assign_floor(supervisions, cuts)
-        return recording, supervisions, cuts
     if dataset_format != "smoothconv":
         raise ValueError(f"Unsupported dataset format: {dataset_format}")
     annotation_path, data_dir = Path(annotation_path), Path(data_dir)
@@ -210,7 +227,6 @@ def prepare_recording(annotation_path, data_dir, cut_mode="multichannel",
             ))
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError(f"{annotation_path}: instance {index}: {error}") from error
-    assign_floor(supervisions, cuts)
     return recording, supervisions, cuts
 
 
@@ -443,6 +459,7 @@ def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate
     if existing and not overwrite:
         raise FileExistsError(f"Outputs already exist; use --overwrite: {existing}")
     stats_acc = {s: Counter() for s in split_names}
+    dropped = {s: {} for s in split_names}
     event_counts, channel_counts, turn_counts = Counter(), Counter(), Counter()
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -462,6 +479,20 @@ def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate
                 recording, supervisions, cuts = prepare_recording(
                     path, data_dir, cut_mode, sampling_rate, text_mode,
                     dataset_format=dataset_format, wav_index=wav_index)
+                split = splits[conversation_key(path)]
+                kept = []
+                for supervision, cut in zip(supervisions, cuts):
+                    reason = drop_reason(supervision.custom)
+                    if reason is None:
+                        kept.append((supervision, cut))
+                        continue
+                    entry = dropped[split].setdefault(reason, {"segments": 0, "hours": 0.0})
+                    entry["segments"] += 1
+                    entry["hours"] += supervision.duration / 3600
+                supervisions = [supervision for supervision, _ in kept]
+                cuts = [cut for _, cut in kept]
+                # After filtering, so that dropped segments never move the floor.
+                assign_floor(supervisions, cuts)
                 if not supervisions:
                     # Lhotse validation fails on an empty set; nothing to train on.
                     logging.warning("Skipping %s: no usable segments", path)
@@ -469,7 +500,6 @@ def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate
                 validate_recordings_and_supervisions(
                     RecordingSet.from_recordings([recording]),
                     SupervisionSet.from_segments(supervisions))
-                split = splits[conversation_key(path)]
                 dump(raw[split, "recordings"], recording.to_dict())
                 for supervision in supervisions:
                     dump(raw[split, "supervisions"], supervision.to_dict())
@@ -559,10 +589,12 @@ def prepare_dataset(data_dir, output_dir, cut_mode="multichannel", sampling_rate
             "turn_labeled_cuts": acc["turn_labeled_cuts"],
             "floor_labeled_cuts": acc["floor_labeled_cuts"],
             "floor_conflict_cuts": acc["floor_conflict_cuts"],
+            "dropped": dropped[split],
             "conversation_ids": sorted(g for g, value in splits.items() if value == split),
         }
         summary["splits"][split] = stats
-        logging.info("%s: %d recordings, %d cuts", split, stats["recordings"], stats["cuts"])
+        logging.info("%s: %d recordings, %d cuts, dropped %s",
+                     split, stats["recordings"], stats["cuts"], dropped[split])
         if not stats["cuts"]:
             logging.warning("%s is empty; adjust ratios or provide more conversations", split)
     for name, value in (("speech_event_labels.json", labels),

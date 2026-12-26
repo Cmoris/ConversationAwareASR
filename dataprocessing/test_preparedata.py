@@ -63,7 +63,8 @@ class PrepareSmoothConvTest(unittest.TestCase):
                  "speaker": "A1", "turn": "complete",
                  "speech event": ["stutter", "laugh"]}},
             {"id": "b", "channelIndex": 0, "start": 0.75, "end": 1.0,
-             "text": "<unclear>", "attributes": {"speech event": ["throat clearing"]}},
+             "text": "<unclear>", "attributes": {
+                 "turn": "backchannel", "speech event": ["throat clearing"]}},
         ]
         path.write_text(json.dumps({"instances": segments}, ensure_ascii=False), encoding="utf-8")
         return path
@@ -218,6 +219,37 @@ class PrepareSmoothConvTest(unittest.TestCase):
         _, sups, cuts = prepare_recording(path, self.root / "input")
         self.assertEqual(len(sups), 2)
         self.assertEqual(len(cuts), 2)
+
+    def test_segments_without_target_are_dropped(self):
+        path = self.make_pair(duration=4)
+
+        def segment(name, channel, start, end, text, speaker, turn=None):
+            return {"id": name, "channelIndex": channel, "start": start, "end": end, "text": text,
+                    "attributes": {"speaker": speaker, "turn": turn}}
+
+        path.write_text(json.dumps({"instances": [
+            segment("speech", 0, 0, 0.5, "好", "A1", "complete"),
+            segment("silent", 0, 0, 3.6, "", "unknown"),
+            segment("noise", 1, 0, 1.8, "<噪声>", "Unknown ", "complete"),
+            segment("unclear", 1, 1.9, 2.0, "<unclear>", "B1", "backchannel"),
+            segment("no_turn", 1, 2.5, 3.0, "嗯", "unknown"),
+        ]}), encoding="utf-8")
+        self.make_pair("empty_seg1_active").write_text(json.dumps({"instances": [
+            segment("x", 0, 0, 0.5, "<笑>", "A1")]}), encoding="utf-8")
+        output = self.root / "output"
+        summary = prepare_dataset(self.root / "input", output, dev_ratio=0, test_ratio=0)
+        cuts = {c.custom["annotation_id"]: c.custom
+                for c in CutSet.from_file(output / "smoothconv_cuts_train.jsonl.gz")}
+        self.assertEqual(set(cuts), {"speech", "unclear", "no_turn"})
+        # The dropped noise "turn" on channel 1 must not take the floor from channel 0.
+        self.assertEqual(cuts["unclear"]["floor_holder"], 0)
+        stats = summary["splits"]["train"]
+        self.assertEqual((stats["recordings"], stats["cuts"]), (1, 3))
+        dropped = stats["dropped"]
+        self.assertEqual({k: v["segments"] for k, v in dropped.items()},
+                         {"no_text_no_turn": 2, "no_text_unknown_speaker": 1})
+        self.assertAlmostEqual(dropped["no_text_no_turn"]["hours"], 4.1 / 3600)
+        self.assertAlmostEqual(dropped["no_text_unknown_speaker"]["hours"], 1.8 / 3600)
 
     def test_split_is_reproducible_and_ratios_validated(self):
         self.assertEqual(conversation_id("123_ABC_seg9_active"), "123_ABC")
